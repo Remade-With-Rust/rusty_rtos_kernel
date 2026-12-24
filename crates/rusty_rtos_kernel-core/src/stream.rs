@@ -666,7 +666,7 @@ where
                 b.meets_trigger(b.bytes_in_buffer())
             };
             if trigger {
-                self.send_completed(buffer)?;
+                self.send_completed(buffer);
             }
         }
         Ok(Ready(written))
@@ -883,7 +883,7 @@ where
                         bytes: received,
                     },
                 );
-                self.receive_completed(buffer)?;
+                self.receive_completed(buffer);
             }
         }
         Ok(Ready(received))
@@ -931,19 +931,27 @@ where
     // A3: ONE caller in the linked kernel, so this pays a prologue and epilogue
     // for a single call. Inlining moves the body rather than duplicating it.
     #[inline(always)]
-    fn send_completed(&mut self, buffer: StreamBufferHandle) -> Result<()> {
+    fn send_completed(&mut self, buffer: StreamBufferHandle) {
         if H::send_completed(self, buffer) {
-            return Ok(());
+            return;
         }
         self.suspend_all();
-        let waiting = self.buffers.resolve(buffer)?.waiting_to_receive;
+        // The bytes have moved, so nothing below can fail the call, and
+        // nothing may leave it early either: the scheduler is suspended.
+        let (waiting, index) = self
+            .buffers
+            .resolve(buffer)
+            .map_or((TaskHandle::NULL, 0), |b| {
+                (b.waiting_to_receive, b.notify_index)
+            });
         if !waiting.is_null() {
-            let index = self.buffers.resolve(buffer)?.notify_index;
-            let _ = self.notify(waiting, index, 0, NotifyAction::None)?;
-            self.buffers.resolve_mut(buffer)?.waiting_to_receive = TaskHandle::NULL;
+            // `Gone` is a reader deleted while it waited: nobody to wake.
+            let _ = self.notify(waiting, index, 0, NotifyAction::None);
+            if let Ok(b) = self.buffers.resolve_mut(buffer) {
+                b.waiting_to_receive = TaskHandle::NULL;
+            }
         }
         let _ = self.resume_all();
-        Ok(())
     }
 
     /// `xStreamBufferSendCompletedFromISR` / `sbSEND_COMPLETED_FROM_ISR`.
@@ -956,14 +964,16 @@ where
     /// # Errors
     /// [`Error::Gone`] for a stale handle.
     pub fn send_completed_from_isr(&mut self, buffer: StreamBufferHandle) -> Result<Woken> {
-        let waiting = self.buffers.resolve(buffer)?.waiting_to_receive;
+        let b = self.buffers.resolve(buffer)?;
+        let (waiting, index) = (b.waiting_to_receive, b.notify_index);
         if waiting.is_null() {
             return Ok(Woken::NO);
         }
-        let index = self.buffers.resolve(buffer)?.notify_index;
-        let (_, woken) = self.notify_from_isr(waiting, index, 0, NotifyAction::None)?;
+        // `Gone` is a reader deleted while it waited: nobody to wake, and
+        // the field is cleared all the same.
+        let notified = self.notify_from_isr(waiting, index, 0, NotifyAction::None);
         self.buffers.resolve_mut(buffer)?.waiting_to_receive = TaskHandle::NULL;
-        Ok(woken)
+        Ok(notified.map_or(Woken::NO, |(_, woken)| woken))
     }
 
     /// `xStreamBufferSendCompletedFromISR` with the C's ANSWER: whether a task
@@ -987,28 +997,36 @@ where
     }
 
     /// `sbRECEIVE_COMPLETED`.
-    fn receive_completed(&mut self, buffer: StreamBufferHandle) -> Result<()> {
+    ///
+    /// Nothing below may fail the call or leave it early, as in
+    /// [`Kernel::send_completed`].
+    fn receive_completed(&mut self, buffer: StreamBufferHandle) {
         self.suspend_all();
-        let waiting = self.buffers.resolve(buffer)?.waiting_to_send;
+        let (waiting, index) = self
+            .buffers
+            .resolve(buffer)
+            .map_or((TaskHandle::NULL, 0), |b| {
+                (b.waiting_to_send, b.notify_index)
+            });
         if !waiting.is_null() {
-            let index = self.buffers.resolve(buffer)?.notify_index;
-            let _ = self.notify(waiting, index, 0, NotifyAction::None)?;
-            self.buffers.resolve_mut(buffer)?.waiting_to_send = TaskHandle::NULL;
+            let _ = self.notify(waiting, index, 0, NotifyAction::None);
+            if let Ok(b) = self.buffers.resolve_mut(buffer) {
+                b.waiting_to_send = TaskHandle::NULL;
+            }
         }
         let _ = self.resume_all();
-        Ok(())
     }
 
     /// `sbRECEIVE_COMPLETED_FROM_ISR`.
     fn receive_completed_from_isr(&mut self, buffer: StreamBufferHandle) -> Result<Woken> {
-        let waiting = self.buffers.resolve(buffer)?.waiting_to_send;
+        let b = self.buffers.resolve(buffer)?;
+        let (waiting, index) = (b.waiting_to_send, b.notify_index);
         if waiting.is_null() {
             return Ok(Woken::NO);
         }
-        let index = self.buffers.resolve(buffer)?.notify_index;
-        let (_, woken) = self.notify_from_isr(waiting, index, 0, NotifyAction::None)?;
+        let notified = self.notify_from_isr(waiting, index, 0, NotifyAction::None);
         self.buffers.resolve_mut(buffer)?.waiting_to_send = TaskHandle::NULL;
-        Ok(woken)
+        Ok(notified.map_or(Woken::NO, |(_, woken)| woken))
     }
 
     // ------------------------------------------------ the ring itself --

@@ -38,6 +38,14 @@ pub struct TestPort {
     in_isr: core::cell::Cell<bool>,
 }
 
+impl TestPort {
+    /// How many critical sections are open. Zero between calls, whatever a
+    /// call answered: one left open is interrupts masked for ever.
+    pub fn nesting(&self) -> u32 {
+        self.nesting.get()
+    }
+}
+
 impl Port for TestPort {
     fn yield_now(&self) {}
     fn yield_from_isr(&self, _woken: Woken) {}
