@@ -103,7 +103,7 @@ impl Command {
         self.id() >= Self::FIRST_FROM_ISR
     }
 
-    const fn is_start_or_reset(self) -> bool {
+    pub(crate) const fn is_start_or_reset(self) -> bool {
         matches!(
             self,
             Self::Start | Self::StartFromIsr | Self::Reset | Self::ResetFromIsr
@@ -472,10 +472,14 @@ where
         // expire that much late. The API differential found it with the
         // daemon below a task (two cores, step 4015: blocked, a tick, then
         // the retry). The first pass's frame on the command queue is what
-        // says this is a retry.
+        // says a command is part-way through; `resume_timer_command` says
+        // whether it is THIS one.
         let caller = self.cur();
-        let retry = self.waiting_on(caller, self.timer_queue);
-        let value = if retry { self.held(caller) } else { value };
+        let value = if self.waiting_on(caller, self.timer_queue) {
+            self.resume_timer_command(caller, timer, command, value)
+        } else {
+            value
+        };
         let message = Message {
             command,
             value,
@@ -501,7 +505,7 @@ where
         // requires the next one to fail.
         match self.post_timer_message(message, ticks) {
             Ok(Wait::Blocked) => {
-                self.hold(caller, value);
+                self.hold(caller, timer, command, value);
                 Ok(Wait::Blocked)
             }
             Ok(Ready(ok)) => {
@@ -663,7 +667,14 @@ where
         };
         // `tracePEND_FUNC_CALL` is not one of the harness's hooks, so this
         // says nothing on either side.
-        self.post_timer_message(message, ticks)
+        let caller = self.cur();
+        let sent = self.post_timer_message(message, ticks);
+        if matches!(sent, Ok(Wait::Blocked)) {
+            // The frame on the command queue is this call's now, so a timer
+            // command an earlier call was abandoned in is over.
+            self.hold(caller, TimerHandle::NULL, message.command, param2);
+        }
+        sent
     }
 
     /// `xTimerPendFunctionCallFromISR`.

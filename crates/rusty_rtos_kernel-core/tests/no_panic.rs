@@ -53,6 +53,44 @@ fn no_call_panics_however_it_is_called() {
     );
 }
 
+/// libFuzzer's bytes, eight at a time; zeros once they run out. The source
+/// `fuzz/fuzz_targets/kernel_api.rs` uses.
+struct Bytes(Vec<u8>, usize);
+
+impl hammer::Entropy for Bytes {
+    fn next_u64(&mut self) -> u64 {
+        let rest = self.0.get(self.1..).unwrap_or(&[]);
+        let mut word = [0_u8; 8];
+        for (w, b) in word.iter_mut().zip(rest) {
+            *w = *b;
+        }
+        self.1 = self.1.saturating_add(8);
+        u64::from_le_bytes(word)
+    }
+}
+
+/// The fuzz target's corpus, seeds and past finds alike, on any host.
+///
+/// The `seed-hang-*` inputs are libFuzzer timeouts: each ran a timer command with
+/// an earlier command's value, and the daemon did not come back
+/// (`tests/timer_retry.rs`). A regression shows as this test never ending.
+#[test]
+fn every_fuzz_input_comes_back() {
+    let corpus = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fuzz/corpus/kernel_api");
+    let Ok(dir) = std::fs::read_dir(corpus) else {
+        // A packaged crate carries its tests and not the workspace's corpus.
+        return;
+    };
+    let mut ran = 0;
+    for entry in dir {
+        let data = std::fs::read(entry.unwrap().path()).unwrap();
+        let calls = (data.len() / 96).clamp(1, 2_000) as u32;
+        let _ = hammer(Bytes(data, 0), calls);
+        ran += 1_u32;
+    }
+    assert!(ran > 16, "only {ran} inputs");
+}
+
 #[test]
 fn a_stale_handle_is_refused_rather_than_followed() {
     let mut k = K::new(TestPort::default(), Counting::default()).unwrap();

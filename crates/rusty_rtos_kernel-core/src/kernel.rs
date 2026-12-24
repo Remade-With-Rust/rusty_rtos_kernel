@@ -43,7 +43,7 @@ use crate::name::Name;
 use crate::queue::Queue;
 use crate::queue::Wait;
 use crate::stream::StreamBuffer;
-use crate::timer::{Message, Timer};
+use crate::timer::{Command, Message, Timer};
 use crate::{OVERHEAD_LISTS, list_slots_for, lists_for};
 
 /// How many times [`Kernel::trace_failure_or_owe`] has been entered.
@@ -230,12 +230,16 @@ pub(crate) struct Tcb {
     /// event item value — so the second call has to know it is the far side
     /// of the switch and not a fresh wait.
     event_blocked: bool,
+    /// Which command [`Tcb::held`] belongs to.
+    held_command: Option<Command>,
     /// What a timer command that blocked on a full command queue is sending:
     /// for `xTimerStart` and `xTimerReset`, the tick count the C read ONCE,
     /// before the send, and carries through the block in its message. See
     /// [`Kernel::timer_command`]. Two words taken out of `_stride_pad`, so it
     /// costs no RAM.
     held: crate::timer::Split64,
+    /// The timer [`Tcb::held`] is for. One of the stride's padding words.
+    held_timer: TimerHandle,
     /// Padding that rounds `Slot<Tcb>` up to a POWER OF TWO (128 bytes), so
     /// `index * size_of::<Slot<Tcb>>()` is a shift and not a multiply.
     ///
@@ -259,18 +263,28 @@ pub(crate) struct Tcb {
 /// 64-bit host only) both change size. Nine words gives 128 bytes on a 32-bit
 /// target -- the number `bench/kernel-ram` pins and `bench/kernel-flash`'s
 /// `mul = 0` depends on -- and four gives 128 on the host. Two of each went to
-/// [`Tcb::held`] (2026-10-02) and one of each to [`Tcb::reap_seq`]
-/// (2026-10-04), so it is six and one now.
+/// [`Tcb::held`] (2026-10-02), one of each to [`Tcb::reap_seq`] (2026-10-04)
+/// and one of each to [`Tcb::held_timer`] (2026-12-24). [`Tcb::held_command`]
+/// then took one more on 32 bits, where the byte-sized fields filled their
+/// last word exactly; so it is four and none now.
 ///
 /// Before this was split, the host slot was 144 bytes and every TCB index cost
 /// a `lea`+`shl` where a power-of-two stride costs one `shl`.
 #[cfg(target_pointer_width = "64")]
-pub(crate) const STRIDE_PAD_WORDS: usize = 1;
+pub(crate) const STRIDE_PAD_WORDS: usize = 0;
 
-/// See the 64-bit case above; seven words is what makes an rv32 `Slot<Tcb>`
+/// See the 64-bit case above; this count is what makes an rv32 `Slot<Tcb>`
 /// 128 bytes, and that number is pinned by two benches.
 #[cfg(not(target_pointer_width = "64"))]
-pub(crate) const STRIDE_PAD_WORDS: usize = 6;
+pub(crate) const STRIDE_PAD_WORDS: usize = 4;
+
+/// The stride itself, so that a field added to [`Tcb`] cannot move it
+/// unnoticed: two arenas one task apart differ by one slot.
+const _: () = assert!(
+    core::mem::size_of::<Arena<TaskKind, Tcb, 9>>()
+        - core::mem::size_of::<Arena<TaskKind, Tcb, 8>>()
+        == 128
+);
 
 /// How many notification slots a task has room for.
 ///
@@ -1703,7 +1717,9 @@ where
             stream_timed: false,
             stream_waited: false,
             stream_local: 0,
+            held_command: None,
             held: crate::timer::Split64::new(0),
+            held_timer: TimerHandle::NULL,
             reap_seq: 0,
             _stride_pad: [0; STRIDE_PAD_WORDS],
         };
@@ -3569,15 +3585,59 @@ where
             .is_ok_and(|t| t.wait.entry_set && t.wait.queue == queue)
     }
 
-    /// The value [`Kernel::hold`] kept for `task`.
-    pub(crate) fn held(&self, task: TaskHandle) -> u64 {
-        self.tcbs.resolve(task).map_or(0, |t| t.held.get())
+    /// The value a timer command sends when `task` already has a wait frame
+    /// on the command queue.
+    ///
+    /// The frame alone does not say WHOSE wait it is. A task woken from (or
+    /// aborted out of) a command that blocked may never call it again and go
+    /// on to issue another, and that one must not be sent with the first
+    /// one's value: a new period arriving as a start's command time is a time
+    /// in the future, and `prvReloadTimer` then reloads towards it for up to
+    /// four billion periods with the daemon never returning. The C cannot do
+    /// this, because its message is a local of the call.
+    ///
+    /// So [`Kernel::hold`] keeps the command and the timer with the value,
+    /// and only the same call again is the retry: it takes the held sample.
+    /// Any other starts its own wait, with its own value and block time.
+    ///
+    /// Out of line: only a call that finds a frame gets here.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn resume_timer_command(
+        &mut self,
+        task: TaskHandle,
+        timer: TimerHandle,
+        command: Command,
+        value: u64,
+    ) -> u64 {
+        if let Ok(tcb) = self.tcbs.resolve_mut(task) {
+            let held = tcb.held.get();
+            if tcb.held_command == Some(command)
+                && tcb.held_timer == timer
+                // A period is the caller's own argument, not a sample of the
+                // clock, so a different one is a different command.
+                && (command.is_start_or_reset() || held == value)
+            {
+                return held;
+            }
+        }
+        self.end_wait(task);
+        let _ = self.take_queue_resume(task);
+        value
     }
 
     /// Keep what a blocked timer command is sending, for its retry.
-    pub(crate) fn hold(&mut self, task: TaskHandle, value: u64) {
+    pub(crate) fn hold(
+        &mut self,
+        task: TaskHandle,
+        timer: TimerHandle,
+        command: Command,
+        value: u64,
+    ) {
         if let Ok(tcb) = self.tcbs.resolve_mut(task) {
             tcb.held = crate::timer::Split64::new(value);
+            tcb.held_timer = timer;
+            tcb.held_command = Some(command);
         }
     }
 
