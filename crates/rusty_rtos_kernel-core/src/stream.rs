@@ -175,20 +175,22 @@ where
         // `xBufferSizeBytes++` before the allocation: the spare byte.
         let length = size.saturating_add(1);
         let base = self.take_bytes(length).ok_or(Error::Full)?;
-        let handle = self
-            .buffers
-            .try_insert(StreamBuffer {
-                base,
-                length,
-                trigger,
-                head: 0,
-                tail: 0,
-                waiting_to_receive: TaskHandle::NULL,
-                waiting_to_send: TaskHandle::NULL,
-                is_message,
-                notify_index: 0,
-            })
-            .map_err(|_| Error::Full)?;
+        let Ok(handle) = self.buffers.try_insert(StreamBuffer {
+            base,
+            length,
+            trigger,
+            head: 0,
+            tail: 0,
+            waiting_to_receive: TaskHandle::NULL,
+            waiting_to_send: TaskHandle::NULL,
+            is_message,
+            notify_index: 0,
+        }) else {
+            // The bytes were already taken, and nothing else would ever
+            // give them back. `new_queue` does the same with its slots.
+            self.give_bytes(base, length);
+            return Err(Error::Full);
+        };
         self.account_for_allocation();
         // The malloc's `xTaskResumeAll` can release a tick and switch us
         // away, and the C's thread then stops there with

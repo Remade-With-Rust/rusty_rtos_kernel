@@ -10,6 +10,7 @@
 mod hammer;
 
 use hammer::{Counting, K, TestPort};
+use rusty_rtos_core::error::Error;
 use rusty_rtos_core::handle::TaskHandle;
 use rusty_rtos_core::isr::Woken;
 use rusty_rtos_kernel_core::Wait;
@@ -99,4 +100,21 @@ fn a_receive_whose_writer_was_deleted_still_receives() {
         balanced(&k);
         assert_eq!(k.stream_buffer_reset(s), Ok(true));
     }
+}
+
+#[test]
+fn a_create_the_arena_refuses_gives_its_bytes_back() {
+    let (mut k, _, _) = two();
+    let mut made = Vec::new();
+    while let Ok(s) = k.stream_buffer_create(8, 1) {
+        made.push(s);
+    }
+    // Out of descriptors, not out of bytes: four of nine bytes are gone.
+    assert_eq!(made.len(), 4);
+    for _ in 0..100 {
+        assert_eq!(k.stream_buffer_create(8, 1), Err(Error::Full));
+    }
+    k.stream_buffer_delete(made.pop().unwrap()).unwrap();
+    // 256 bytes, 27 in use: the rest is still there to be had.
+    assert!(k.stream_buffer_create(200, 1).is_ok());
 }
