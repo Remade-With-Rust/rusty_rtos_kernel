@@ -24,7 +24,7 @@ use rusty_rtos_core::error::{Error, Result};
 use rusty_rtos_core::handle::{EventGroupHandle, TaskHandle};
 use rusty_rtos_core::hooks::TickHook;
 use rusty_rtos_core::isr::Woken;
-use rusty_rtos_core::list::ListId;
+use rusty_rtos_core::list::{ItemId, ListId};
 use rusty_rtos_core::port::Port;
 use rusty_rtos_core::trace::{Event, Trace};
 
@@ -204,8 +204,25 @@ where
             g.bits |= bits;
             after = g.bits;
         }
+        let Some(first) = self.lists.head(list)? else {
+            let _ = self.resume_all();
+            return Ok(after);
+        };
+        self.event_group_wake(group, first, after)
+    }
+
+    /// The walk of `xEventGroupSetBits`, for a group somebody waits on, with
+    /// the scheduler already suspended. Out of line: a set that finds nobody
+    /// waiting keeps no frame for it.
+    #[inline(never)]
+    fn event_group_wake(
+        &mut self,
+        group: EventGroupHandle,
+        first: ItemId,
+        after: u32,
+    ) -> Result<u32> {
         let mut to_clear: u32 = 0;
-        let mut item = self.lists.head(list)?;
+        let mut item = Some(first);
         while let Some(this) = item {
             // The next one is read before this one is unblocked, because
             // unblocking takes it off the list this walk is standing in.
