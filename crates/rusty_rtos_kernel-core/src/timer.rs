@@ -464,6 +464,39 @@ where
         value: u64,
         ticks: u64,
     ) -> Result<Wait<bool>> {
+        // A queue with room takes the message, so nothing has to be kept for
+        // the retry of a send that waits, and the call pays no registers to
+        // keep it in. With no task stopped part-way through a queue call,
+        // `queue_send_generic` has no way to answer `Blocked` here.
+        if !T::EMITS
+            && self.queue_resumes == 0
+            && !command.is_from_isr()
+            && !self.waiting_on(self.cur(), self.timer_queue)
+            && self.timer_queue_has_room()
+        {
+            let message = Message {
+                command,
+                value,
+                timer,
+                ..Message::default()
+            };
+            let ticks = if self.is_running() { ticks } else { 0 };
+            return self.post_timer_message(message, ticks);
+        }
+        self.timer_command_waiting(timer, command, value, ticks)
+    }
+
+    /// The whole of [`Kernel::timer_command`]: for a send that may have to
+    /// wait or is the retry of one that did, and for a sink with a line to
+    /// write.
+    #[inline(never)]
+    fn timer_command_waiting(
+        &mut self,
+        timer: TimerHandle,
+        command: Command,
+        value: u64,
+        ticks: u64,
+    ) -> Result<Wait<bool>> {
         // The retry of a command that blocked on a full queue sends what its
         // first pass built. `xTimerStart` and `xTimerReset` read the tick
         // count ONCE, before the send, and the C carries that sample in the

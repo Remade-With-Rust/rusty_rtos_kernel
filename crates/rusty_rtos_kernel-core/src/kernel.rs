@@ -469,7 +469,7 @@ pub struct Kernel<
     /// the arena. Only the three sites that park a task raise it, and only a
     /// take that finds a slot set lowers it, so it counts exactly the slots
     /// that are not `QueueResume::No`.
-    queue_resumes: u16,
+    pub(crate) queue_resumes: u16,
     /// How many tasks are parked inside an event-group wait, for the same
     /// reason [`Kernel::queue_resumes`] exists: `take_event_resume` runs at
     /// the top of every `event_group_wait_bits` and every `event_group_sync`,
