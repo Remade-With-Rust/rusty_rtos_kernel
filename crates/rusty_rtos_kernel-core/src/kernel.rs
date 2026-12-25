@@ -4804,16 +4804,51 @@ where
 
     /// `xTaskResumeAll`; `true` when it yielded on the caller's behalf.
     ///
-    /// Out of line for the cold callers; the body is [`Kernel::resume_all_inline`].
+    /// Out of line, and in two halves: the first answers that the suspension
+    /// left nothing behind, which it almost always did, and hands the rest --
+    /// its critical section still open -- to the second. That call is a jump,
+    /// so this half keeps no frame. `resume_all_inline` is the same thing for
+    /// the callers that want it in line.
     #[inline(never)]
     pub fn resume_all(&mut self) -> bool {
-        self.resume_all_inline()
+        self.enter_critical();
+        self.suspended_depth = self.suspended_depth.saturating_sub(1);
+        if self.suspended_depth == 0
+            && self.task_count > 0
+            && (!self.lists.is_empty_of(Self::pending_ready_list())
+                || self.pended_ticks > 0
+                || self.pending_here())
+        {
+            return self.resume_all_owed();
+        }
+        self.exit_critical();
+        false
     }
 
-    /// The body of [`Kernel::resume_all`], in line for the hot callers
-    /// (one shared body under the `small` feature).
-    #[cfg_attr(not(feature = "small"), inline(always))]
-    #[cfg_attr(feature = "small", inline(never))]
+    /// The rest of `resume_all`, in the critical section it opened.
+    #[inline(never)]
+    fn resume_all_owed(&mut self) -> bool {
+        self.drain_pending_ready();
+        self.unwind_pended_ticks();
+        let owed = self.pending_here();
+        if owed {
+            // taskYIELD_TASK_CORE_IF_USING_PREEMPTION: inside the section.
+            self.port_yield();
+        }
+        self.exit_critical();
+        owed && C::USE_PREEMPTION
+    }
+
+    /// [`Kernel::resume_all`] in line, under the `small` feature a call to it.
+    #[cfg(feature = "small")]
+    #[inline(always)]
+    pub(crate) fn resume_all_inline(&mut self) -> bool {
+        self.resume_all()
+    }
+
+    /// [`Kernel::resume_all`] in line, for the hot callers.
+    #[cfg(not(feature = "small"))]
+    #[inline(always)]
     pub(crate) fn resume_all_inline(&mut self) -> bool {
         let mut already_yielded = false;
         self.enter_critical();
