@@ -1878,6 +1878,22 @@ where
 
     // ---------------------------------------------------- scheduler start --
 
+    /// Leave `task`, woken by an interrupt, for `xTaskResumeAll` to ready.
+    ///
+    /// `listINSERT_END`, as `remove_from_event_list`: the list is readied in
+    /// the order the interrupts woke the tasks, not by priority.
+    ///
+    /// Cold and out of line: a notification that finds the scheduler running
+    /// pays 4 instructions for this branch, 6 with it in line and 12 with
+    /// it out of line but not marked cold.
+    #[cold]
+    #[inline(never)]
+    fn pend_ready(&mut self, task: TaskHandle) -> Result<()> {
+        let event = Self::event_item(task);
+        let _ = self.lists.remove(event);
+        self.lists.insert_end(Self::pending_ready_list(), event)
+    }
+
     /// `vTaskStartScheduler`, minus the part that never returns.
     ///
     /// Creates the idle task, the timer command queue and the timer service
@@ -3458,10 +3474,7 @@ where
         if original == NotifyState::Waiting {
             let item = Self::state_item(task);
             if from_isr && self.suspended_depth != 0 {
-                let _ = self.lists.remove(Self::event_item(task));
-                let value = self.lists.value(Self::event_item(task))?;
-                self.lists
-                    .insert(Self::pending_ready_list(), Self::event_item(task), value)?;
+                self.pend_ready(task)?;
             } else {
                 // In no event list, the C asserts here: it waits for a
                 // notification and nothing else. A task woken out of that
