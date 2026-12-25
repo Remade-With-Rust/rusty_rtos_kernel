@@ -1063,7 +1063,11 @@ where
                 // `length.to_le_bytes()`, not `(length as u64).to_le_bytes()`:
                 // the widening wrote eight bytes on a target whose `size_t` is
                 // four, and the top half was never sent.
-                next_head = if Self::MESSAGE_LENGTH_BYTES <= core::mem::size_of::<usize>() {
+                next_head = if let Some(next) =
+                    Self::write_whole_prefix(bytes, base, ring, length, next_head)
+                {
+                    next
+                } else if Self::MESSAGE_LENGTH_BYTES <= core::mem::size_of::<usize>() {
                     let raw = length.to_le_bytes();
                     let prefix = raw.get(..Self::MESSAGE_LENGTH_BYTES).unwrap_or(&raw);
                     Self::write_bytes_into(bytes, base, ring, prefix, next_head)
@@ -1131,6 +1135,27 @@ where
             };
         }
         Ok(count)
+    }
+
+    /// A length prefix that fits before the ring's end, which is nearly every
+    /// one: a word whose size is known, so it is stores and no call. `None`
+    /// when it wraps, or when the prefix is not the target's word.
+    #[inline(always)]
+    fn write_whole_prefix(
+        bytes: &mut [u8],
+        base: usize,
+        ring: usize,
+        length: usize,
+        head: usize,
+    ) -> Option<usize> {
+        if Self::MESSAGE_LENGTH_BYTES != core::mem::size_of::<usize>() {
+            return None;
+        }
+        *bytes
+            .get_mut(base.wrapping_add(head)..base.wrapping_add(ring))?
+            .first_chunk_mut()? = length.to_le_bytes();
+        let next = head.wrapping_add(Self::MESSAGE_LENGTH_BYTES);
+        Some(if next >= ring { 0 } else { next })
     }
 
     /// `prvWriteBytesToBuffer`: the ring wrap, in two `memcpy`s.
