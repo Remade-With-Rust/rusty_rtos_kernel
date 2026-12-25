@@ -4732,9 +4732,13 @@ where
             let Ok(task) = self.task_of_event_item(item) else {
                 break;
             };
+            // Read once, before the list edits, as `resume` does.
+            let Ok(woken) = self.tcbs.resolve(task).map(|t| t.priority) else {
+                break;
+            };
             let _ = self.lists.remove(Self::event_item(task));
             let _ = self.lists.remove(Self::state_item(task));
-            if self.add_task_to_ready_list(task).is_err() {
+            if self.add_task_to_ready_list_at(task, woken).is_err() {
                 break;
             }
             moved_any = true;
@@ -4747,11 +4751,8 @@ where
             // picked ANOTHER: two cores both running idle, an ISR give under
             // suspension woke a task onto core 1, and the resume yielded
             // core 0 as well (the API differential, step 14312).
-            if C::NUMBER_OF_CORES == 1 {
-                let woken = self.tcbs.resolve(task).map(|t| t.priority).unwrap_or(0);
-                if woken > self.current_priority() {
-                    self.set_pending_here(true);
-                }
+            if C::NUMBER_OF_CORES == 1 && woken > self.current_priority() {
+                self.set_pending_here(true);
             }
         }
         if moved_any {
