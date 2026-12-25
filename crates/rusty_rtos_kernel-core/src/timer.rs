@@ -1034,14 +1034,27 @@ where
     /// # Errors
     /// As the queue receive.
     pub fn process_one_timer_command(&mut self, ticks: u64) -> Result<Wait<bool>> {
-        match self.timer_receive_command(ticks)? {
-            Wait::Blocked => Ok(Wait::Blocked),
-            Ready(None) => Ok(Ready(false)),
-            Ready(Some(message)) => {
+        // `timer_receive_command`'s own match, and not a call to it: a whole
+        // `Message` inside a `Result` of a `Wait` of an `Option` is taken
+        // apart into bytes and put together again on the way through.
+        match self.queue_receive(self.timer_queue, ticks) {
+            Ok(Ready(slot)) => {
+                let message = self.timer_message(slot);
                 self.timer_execute_command(message)?;
                 Ok(Ready(true))
             }
+            Ok(Wait::Blocked) => Ok(Wait::Blocked),
+            Err(_) => Ok(Ready(false)),
         }
+    }
+
+    /// A copy of the message a received slot names.
+    #[inline(always)]
+    fn timer_message(&self, slot: u64) -> Message {
+        self.timer_messages
+            .get(slot as usize)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// The first half of [`Kernel::process_one_timer_command`]: the
@@ -1063,12 +1076,7 @@ where
     /// As the queue receive.
     pub fn timer_receive_command(&mut self, ticks: u64) -> Result<Wait<Option<Message>>> {
         match self.queue_receive(self.timer_queue, ticks) {
-            Ok(Ready(slot)) => Ok(Ready(Some(
-                self.timer_messages
-                    .get(slot as usize)
-                    .copied()
-                    .unwrap_or_default(),
-            ))),
+            Ok(Ready(slot)) => Ok(Ready(Some(self.timer_message(slot)))),
             Ok(Wait::Blocked) => Ok(Wait::Blocked),
             Err(_) => Ok(Ready(None)),
         }
