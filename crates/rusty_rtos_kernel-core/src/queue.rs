@@ -213,26 +213,11 @@ where
     /// [`Error::Gone`] for a stale handle.
     pub fn queue_delete(&mut self, queue: QueueHandle) -> Result<()> {
         let q = *self.queues.resolve(queue)?;
-        // Give the item storage back when it is the last thing allocated.
-        //
-        // `new_queue` bump-allocates from `slots_used` and, until
-        // 2026-09-21, nothing ever lowered it: the DESCRIPTOR came back and
-        // the storage did not, so a create/delete loop exhausted `SLOTS`
-        // permanently. `AbortDelay` hits it after ~108 passes, which is how
-        // it was found, and any application with a queue per connection or
-        // per job hits it too.
-        //
-        // This is the same move `give_bytes` already makes for the byte
-        // arena — that allocator exists because "a bump allocator would run
-        // out in a few hundred ticks", and the identical argument applies
-        // here and was simply never made.
-        //
-        // Deliberately the END-OF-ARENA case only, and not a free list.
-        // The pattern that needs this is create-then-delete of the same
-        // object, where the deleted extent IS the last one, and it is what
-        // the corpus exercises. An out-of-order delete still strands its
-        // slots; that wants the full `free_blocks` treatment and is a
-        // larger change with more to prove.
+        // Give the item storage back, wherever it sits: `give_slots` keeps a
+        // free list and joins an extent to the neighbours it touches, so an
+        // out-of-order delete strands nothing. Until 2026-09-21 nothing came
+        // back at all, and a create/delete loop used `SLOTS` up for good;
+        // `AbortDelay` hits that after ~108 passes, which is how it was found.
         if q.kind.carries_data() {
             self.give_slots(q.base, q.length);
         }

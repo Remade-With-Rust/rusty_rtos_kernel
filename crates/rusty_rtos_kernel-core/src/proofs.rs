@@ -769,12 +769,12 @@ fn typed_a_refused_send_does_not_disturb_a_queued_value() {
 }
 
 // `Task/TaskDelete`, `Task/TaskGetTaskNumber`, `Task/TaskCheckForTimeOut`
-// and `Task/TaskSetTimeOutState` have no harness yet, and the reason is the
-// same in each case: the surface they prove is not public here. There is no
-// `vTaskDelete` on this kernel — nothing in the corpus deletes a task —
-// task numbers belong to `configUSE_TRACE_FACILITY`, which is off, and the
-// timeout pair is internal to the blocking calls, which `queue_receive` and
-// `queue_generic_send` above drive through it with a symbolic block time.
+// and `Task/TaskSetTimeOutState` have no harness yet. The first is only
+// unwritten: `Kernel::task_delete` exists. The other three prove a surface
+// that is not public here: task numbers belong to `configUSE_TRACE_FACILITY`,
+// which is off, and the timeout pair is internal to the blocking calls, which
+// `queue_receive` and `queue_generic_send` above drive through it with a
+// symbolic block time.
 // The `*Static` variants of six queue proofs have no counterpart either:
 // this kernel has one allocation story, the arena, and it is the static one.
 

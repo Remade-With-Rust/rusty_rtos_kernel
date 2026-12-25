@@ -417,6 +417,13 @@ impl<T> Mutex<T> {
     /// Answers `None` — without running `f` — when the mutex could not be
     /// taken in `ticks`, which is the C's `xSemaphoreTake( ... ) != pdPASS`
     /// branch that is so easy to leave empty.
+    ///
+    /// With `ticks` above 0 on a mutex somebody holds, `None` is also the
+    /// answer of a call that BLOCKED. The task is then parked on the mutex and
+    /// makes the same call again when it next runs, as with any blocking call
+    /// here; it has not timed out yet. A caller that has to tell the two apart
+    /// calls [`Raw::raw_mutex_take`] on [`Self::handle`], which answers
+    /// [`Wait::Blocked`] for the one and `Error::Empty` for the other.
     pub fn with<K: Raw, R>(
         &self,
         kernel: &mut K,
