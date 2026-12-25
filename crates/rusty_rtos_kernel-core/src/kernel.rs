@@ -3074,7 +3074,6 @@ where
             self.set_notify_blocked(caller, true);
             return Ok(Wait::Blocked);
         }
-        self.set_notify_blocked(caller, false);
         self.enter_critical();
         self.note_exits();
         self.trace_task(caller, |task, name| Event::TaskNotifyWait {
@@ -3082,16 +3081,21 @@ where
             name,
             index,
         });
-        let value = self.notified_value_of(caller, index);
-        let received = self.notify_state_of(caller, index) == NotifyState::Received;
+        // One resolve for the reads, the writes and `notify_blocked`, as in
+        // `notify_take`. There were four, and nothing between them moves a TCB.
+        let mut value = 0;
+        let mut received = false;
         if let Ok(tcb) = self.tcbs.resolve_mut(caller) {
-            if received {
-                if let Some(slot) = tcb.notified.get_mut(index) {
+            tcb.notify_blocked = false;
+            if let Some(slot) = tcb.notify_state.get_mut(index) {
+                received = *slot == NotifyState::Received;
+                *slot = NotifyState::NotWaiting;
+            }
+            if let Some(slot) = tcb.notified.get_mut(index) {
+                value = *slot;
+                if received {
                     *slot &= !clear_on_exit;
                 }
-            }
-            if let Some(slot) = tcb.notify_state.get_mut(index) {
-                *slot = NotifyState::NotWaiting;
             }
         }
         self.exit_critical();
