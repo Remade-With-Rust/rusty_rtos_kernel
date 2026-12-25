@@ -4462,7 +4462,7 @@ where
         self.account_for_allocation();
         // `vPortFree( pxTCB )`.
         self.account_for_allocation();
-        let _ = self.tcbs.remove(task);
+        let _ = self.tcbs.discard(task);
 
         // The index is now free for reuse, so mark the task UNSTARTED.
         //
