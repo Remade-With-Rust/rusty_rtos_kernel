@@ -3398,11 +3398,17 @@ where
         action: NotifyAction,
         from_isr: bool,
     ) -> Result<(bool, bool)> {
-        let original = self.notify_state_of(task, index);
+        let mut original = NotifyState::NotWaiting;
         let mut ok = true;
+        // Read with the notification and carried: after the list edits below
+        // LLVM cannot prove the TCB unchanged, and it was resolved twice more
+        // for this.
+        let woken;
         {
             let tcb = self.tcbs.resolve_mut(task)?;
+            woken = tcb.priority;
             if let Some(slot) = tcb.notify_state.get_mut(index) {
+                original = *slot;
                 *slot = NotifyState::Received;
             }
             if let Some(slot) = tcb.notified.get_mut(index) {
@@ -3448,7 +3454,7 @@ where
                 // way through, with the scheduler suspended.
                 let _ = self.lists.remove(Self::event_item(task));
                 let _ = self.lists.remove(item);
-                self.add_task_to_ready_list(task)?;
+                self.add_task_to_ready_list_at(task, woken)?;
                 // `configUSE_TICKLESS_IDLE`: a task that leaves the delayed
                 // list early must not leave its wake time behind as the next
                 // unblock time, or a tickless sleep is cut short and a step
@@ -3457,7 +3463,6 @@ where
                     self.reset_next_task_unblock_time();
                 }
             }
-            let woken = self.tcbs.resolve(task).map(|t| t.priority).unwrap_or(0);
             if C::NUMBER_OF_CORES > 1 {
                 // `prvYieldForTask`; the caller's flag is whether THIS core
                 // now owes a yield, and a task-side notify takes it here.
