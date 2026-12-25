@@ -2190,26 +2190,28 @@ where
         // time, so the item IS the task, and the walk can skip a held one
         // without resolving it through the arena. Only the task chosen is
         // resolved. A core holding nothing names an item no list can contain.
+        // Words and not `ItemId`s: two halfwords go into one register, and the
+        // walk then shifts them out of it for every compare.
         //
         // Once the scheduler runs, no core's current task is null: the idle
         // tasks take every core before `running` is set, and only a pick ever
         // replaces one. So the null test -- a compare and a select per core,
         // on every switch -- is for a switch made before the start.
-        let held: [ItemId; MAX_CORES] = if self.running {
+        let held: [u32; MAX_CORES] = if self.running {
             core::array::from_fn(|c| {
                 if c < Self::cores() {
-                    Self::state_item(self.current_of(c))
+                    u32::from(Self::state_item(self.current_of(c)))
                 } else {
-                    ItemId::MAX
+                    u32::MAX
                 }
             })
         } else {
             core::array::from_fn(|c| {
                 let task = self.current_of(c);
                 if c < Self::cores() && !task.is_null() {
-                    Self::state_item(task)
+                    u32::from(Self::state_item(task))
                 } else {
-                    ItemId::MAX
+                    u32::MAX
                 }
             })
         };
@@ -2233,7 +2235,7 @@ where
                 // in (`mov %r11d,%r12d`, 53,176 times in semtest).
                 let mut pick = None;
                 for item in self.lists.iter(list) {
-                    if !held.contains(&item) {
+                    if !held.contains(&u32::from(item)) {
                         if let Some(task) = self.tcbs.handle_at(item) {
                             pick = Some(Some(task));
                             break;
