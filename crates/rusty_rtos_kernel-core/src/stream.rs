@@ -1166,7 +1166,7 @@ where
                 bytes.get_mut(from..from.wrapping_add(first)),
                 data.get(..first),
             ) {
-                dst.copy_from_slice(src);
+                copy_bytes(dst, src);
             }
             let rest = data.len().wrapping_sub(first);
             if rest > 0 {
@@ -1174,7 +1174,7 @@ where
                     bytes.get_mut(base..base.wrapping_add(rest)),
                     data.get(first..),
                 ) {
-                    dst.copy_from_slice(src);
+                    copy_bytes(dst, src);
                 }
                 return rest;
             }
@@ -1215,7 +1215,7 @@ where
                 out.get_mut(..first),
                 bytes.get(from..from.wrapping_add(first)),
             ) {
-                dst.copy_from_slice(src);
+                copy_bytes(dst, src);
             }
             let rest = out.len().wrapping_sub(first);
             if rest > 0 {
@@ -1223,7 +1223,7 @@ where
                     out.get_mut(first..),
                     bytes.get(base..base.wrapping_add(rest)),
                 ) {
-                    dst.copy_from_slice(src);
+                    copy_bytes(dst, src);
                 }
                 return rest;
             }
@@ -1280,6 +1280,44 @@ where
         };
         (usize::from_le_bytes(raw), next)
     }
+}
+
+/// One of the ring's copies; both slices are the same length.
+#[inline(always)]
+fn copy_bytes(dst: &mut [u8], src: &[u8]) {
+    if src.len() >= 16 {
+        dst.copy_from_slice(src);
+    } else {
+        copy_short(dst, src);
+    }
+}
+
+/// Fewer than sixteen bytes, by the bits of the length: eight, four, two, one.
+///
+/// `memcpy` moves those a byte at a time on rv32, 56 instructions for eight
+/// bytes, where this takes 31. There is no loop here on purpose: LLVM turns a
+/// copying loop back into the call to `memcpy`.
+#[inline(never)]
+fn copy_short(dst: &mut [u8], src: &[u8]) {
+    let n = src.len();
+    // Each step starts where the larger ones before it stopped.
+    macro_rules! step {
+        ($size:literal, $at:expr) => {
+            if n & $size != 0 {
+                let at = $at;
+                if let (Some(d), Some(s)) = (
+                    dst.get_mut(at..).and_then(|d| d.first_chunk_mut::<$size>()),
+                    src.get(at..).and_then(|s| s.first_chunk::<$size>()),
+                ) {
+                    *d = *s;
+                }
+            }
+        };
+    }
+    step!(8, 0);
+    step!(4, n & 8);
+    step!(2, n & 12);
+    step!(1, n & 14);
 }
 
 // ================================================================ tests ==
