@@ -1664,6 +1664,19 @@ where
         }
     }
 
+    /// `queueYIELD_IF_USING_PREEMPTION()` and its `tasks.c` twins: whether a
+    /// call that woke a task above the running one yields for it. Not in a
+    /// one-core cooperative build, where that task waits until the running
+    /// one blocks or yields.
+    ///
+    /// On two cores the question is not asked here: whether THIS core owes a
+    /// yield was decided where the task was readied, and the cooperative
+    /// oracle trace pins what becomes of it.
+    ///
+    /// A `const` in the callers' own conditions, and not a wrapper around
+    /// `port_yield`: the wrapper moved nine rows by up to +1.07%.
+    pub(crate) const YIELDS_ON_WAKE: bool = C::USE_PREEMPTION || C::NUMBER_OF_CORES > 1;
+
     /// `taskYIELD()` from a task body (the idle task's yield).
     pub fn task_yield(&mut self) {
         self.port_yield();
@@ -3484,7 +3497,7 @@ where
                     // is why the tick hook runs before the yield-pending
                     // test and not after it.
                     self.set_pending_here(true);
-                } else {
+                } else if Self::YIELDS_ON_WAKE {
                     // taskYIELD_ANY_CORE_IF_USING_PREEMPTION, inside the
                     // section.
                     self.port_yield();
@@ -4098,7 +4111,7 @@ where
         let woken = self.tcbs.resolve(task).map(|t| t.priority).unwrap_or(0);
         if C::NUMBER_OF_CORES > 1 {
             let _ = self.smp_readied(task, woken);
-        } else if woken > self.current_priority() {
+        } else if C::USE_PREEMPTION && woken > self.current_priority() {
             self.set_pending_here(true);
         }
         let _ = self.resume_all();
@@ -4839,7 +4852,7 @@ where
         self.drain_pending_ready();
         self.unwind_pended_ticks();
         let owed = self.pending_here();
-        if owed {
+        if Self::YIELDS_ON_WAKE && owed {
             // taskYIELD_TASK_CORE_IF_USING_PREEMPTION: inside the section.
             self.port_yield();
         }
@@ -4869,7 +4882,7 @@ where
                 if self.pended_ticks > 0 {
                     self.unwind_pended_ticks();
                 }
-                if self.pending_here() {
+                if Self::YIELDS_ON_WAKE && self.pending_here() {
                     if C::USE_PREEMPTION {
                         already_yielded = true;
                     }

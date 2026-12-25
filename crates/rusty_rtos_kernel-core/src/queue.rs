@@ -518,7 +518,10 @@ where
                 q.tx_lock = UNLOCKED;
             }
             let senders = Self::queue_send_list(queue);
-            if !self.lists.is_empty_of(senders) && self.remove_from_event_list(senders)? {
+            if !self.lists.is_empty_of(senders)
+                && self.remove_from_event_list(senders)?
+                && Self::YIELDS_ON_WAKE
+            {
                 // queueYIELD_IF_USING_PREEMPTION(), inside the section.
                 self.port_yield();
             }
@@ -1071,7 +1074,7 @@ where
                 // An overwrite of an item that was already present is not an
                 // arrival: the count did not change, so the set is not told.
                 let overwrote = position == Position::Overwrite && previously_waiting > 0;
-                if !overwrote && self.notify_queue_set_container(queue)? {
+                if !overwrote && self.notify_queue_set_container(queue)? && Self::YIELDS_ON_WAKE {
                     self.port_yield();
                 }
                 self.exit_critical();
@@ -1095,7 +1098,7 @@ where
                 false
             };
             // queueYIELD_IF_USING_PREEMPTION(), inside the section.
-            if woke_higher || (yield_required && !had_receivers) {
+            if Self::YIELDS_ON_WAKE && (woke_higher || (yield_required && !had_receivers)) {
                 self.port_yield();
             }
             self.exit_critical();
@@ -1439,7 +1442,10 @@ where
                 // A peek wakes another *receiver*, not a sender: the item
                 // is still there.
                 let receivers = Self::queue_receive_list(queue);
-                if !self.lists.is_empty_of(receivers) && self.remove_from_event_list(receivers)? {
+                if !self.lists.is_empty_of(receivers)
+                    && self.remove_from_event_list(receivers)?
+                    && Self::YIELDS_ON_WAKE
+                {
                     self.port_yield();
                 }
             } else {
@@ -1448,7 +1454,10 @@ where
                     self.increment_mutexes_held(caller);
                 }
                 let senders = Self::queue_send_list(queue);
-                if !self.lists.is_empty_of(senders) && self.remove_from_event_list(senders)? {
+                if !self.lists.is_empty_of(senders)
+                    && self.remove_from_event_list(senders)?
+                    && Self::YIELDS_ON_WAKE
+                {
                     self.port_yield();
                 }
             }
