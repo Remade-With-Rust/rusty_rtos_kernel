@@ -118,3 +118,41 @@ fn a_create_the_arena_refuses_gives_its_bytes_back() {
     // 256 bytes, 27 in use: the rest is still there to be had.
     assert!(k.stream_buffer_create(200, 1).is_ok());
 }
+
+#[test]
+fn a_member_of_a_deleted_set_goes_on_working() {
+    let (mut k, hi, lo) = two();
+    let set = k.queue_create_set(4).unwrap();
+    let q = k.queue_create(4).unwrap();
+    assert_eq!(k.queue_add_to_set(q, set), Ok(true));
+    k.queue_delete(set).unwrap();
+
+    assert_eq!(k.queue_send(q, 7, 0), Ok(Wait::Ready(())));
+    balanced(&k);
+    assert_eq!(k.queue_send_from_isr(q, 8), Ok(Woken::NO));
+    assert_eq!(k.queue_receive(q, 0), Ok(Wait::Ready(7)));
+    assert_eq!(k.queue_receive(q, 0), Ok(Wait::Ready(8)));
+
+    // It is a plain queue again: a send wakes the task waiting on it, and
+    // another set may have it.
+    assert_eq!(k.queue_receive(q, 50), Ok(Wait::Blocked));
+    switch_to(&mut k, lo);
+    assert_eq!(k.queue_send(q, 9, 0), Ok(Wait::Ready(())));
+    switch_to(&mut k, hi);
+    assert_eq!(k.queue_receive(q, 50), Ok(Wait::Ready(9)));
+    let other = k.queue_create_set(4).unwrap();
+    assert_eq!(k.queue_add_to_set(q, other), Ok(true));
+    balanced(&k);
+}
+
+#[test]
+fn a_member_of_a_deleted_set_may_join_another() {
+    let (mut k, _, _) = two();
+    let set = k.queue_create_set(4).unwrap();
+    let q = k.queue_create(4).unwrap();
+    assert_eq!(k.queue_add_to_set(q, set), Ok(true));
+    let other = k.queue_create_set(4).unwrap();
+    assert_eq!(k.queue_add_to_set(q, other), Ok(false));
+    k.queue_delete(set).unwrap();
+    assert_eq!(k.queue_add_to_set(q, other), Ok(true));
+}

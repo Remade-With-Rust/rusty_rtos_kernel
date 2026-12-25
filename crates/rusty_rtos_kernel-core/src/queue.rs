@@ -574,7 +574,8 @@ where
                 return Ok(false);
             }
             let member = self.queues.resolve(queue)?;
-            if !member.set_container.is_null() || member.waiting != 0 {
+            // In a set, and the set still exists: a deleted one holds nothing.
+            if self.queues.contains(member.set_container) || member.waiting != 0 {
                 return Ok(false);
             }
             self.queues.resolve_mut(queue)?.set_container = set;
@@ -672,7 +673,14 @@ where
     #[cold]
     fn notify_queue_set_container(&mut self, queue: QueueHandle) -> Result<bool> {
         let set = self.queues.resolve(queue)?.set_container;
-        let container = *self.queues.resolve(set)?;
+        let Ok(&container) = self.queues.resolve(set) else {
+            // The set was deleted with this queue still in it. Nobody can
+            // select from it, so nobody is told and the queue leaves it. An
+            // error here would come out of the middle of the caller's
+            // critical section, after the item had gone in.
+            self.queues.resolve_mut(queue)?.set_container = QueueHandle::NULL;
+            return Ok(false);
+        };
         if container.waiting >= container.length {
             // The C asserts this cannot happen and does nothing if it does.
             return Ok(false);
