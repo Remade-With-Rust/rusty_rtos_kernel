@@ -941,8 +941,12 @@ where
 
     /// The callback itself, through the application's hook.
     fn fire_timer(&mut self, timer: TimerHandle) {
+        // The name only for a sink that reads one, as at the create and the
+        // command send: the copy and the `from_utf8` behind `as_str` are most
+        // of what a fire costs.
         let (name, callback, id) = match self.timers.resolve(timer) {
-            Ok(t) => (t.name, t.callback, t.id.get()),
+            Ok(t) if T::WANTS_NAMES => (t.name, t.callback, t.id.get()),
+            Ok(t) => (Name::default(), t.callback, t.id.get()),
             Err(_) => return,
         };
         let tick = self.tick;
@@ -951,7 +955,7 @@ where
             tick,
             Event::TimerExpired {
                 timer,
-                name: name.as_str(),
+                name: if T::WANTS_NAMES { name.as_str() } else { "" },
             },
         );
         H::timer(self, timer, callback, id);
