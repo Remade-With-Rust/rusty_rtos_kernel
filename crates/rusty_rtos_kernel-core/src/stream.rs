@@ -1265,6 +1265,21 @@ where
                 next,
             );
         }
+        // A whole word before the ring's end, which is nearly every prefix: a
+        // copy whose length is known, so it is loads and stores and no call.
+        if Self::MESSAGE_LENGTH_BYTES == core::mem::size_of::<usize>() {
+            let from = base.wrapping_add(tail);
+            if let Some(raw) = bytes
+                .get(from..base.wrapping_add(ring))
+                .and_then(|b| b.first_chunk())
+            {
+                let next = tail.wrapping_add(Self::MESSAGE_LENGTH_BYTES);
+                return (
+                    usize::from_le_bytes(*raw),
+                    if next >= ring { 0 } else { next },
+                );
+            }
+        }
         let mut raw = [0_u8; core::mem::size_of::<usize>()];
         // Delegated. This held its OWN two-copy ring walk plus a byte-at-a-time
         // fallback -- a third hand-rolled version of the same walk -- and the
