@@ -5115,6 +5115,8 @@ where
         self.lists
             .set_value(item, value | EVENT_LIST_ITEM_VALUE_IN_USE)?;
         let task = self.task_of_event_item(item)?;
+        // Read here and carried, as `remove_from_event_list` does.
+        let woken = self.tcbs.resolve(task)?.priority;
         let _ = self.lists.remove(item);
         // `configUSE_TICKLESS_IDLE`: here the C resets BEFORE the task leaves
         // its delayed list, so the answer can still be the task's own wake.
@@ -5122,8 +5124,7 @@ where
             self.reset_next_task_unblock_time();
         }
         let _ = self.lists.remove(Self::state_item(task));
-        self.add_task_to_ready_list(task)?;
-        let woken = self.tcbs.resolve(task)?.priority;
+        self.add_task_to_ready_list_at(task, woken)?;
         if C::NUMBER_OF_CORES > 1 {
             let _ = self.smp_readied(task, woken);
         } else if woken > self.current_priority() {
