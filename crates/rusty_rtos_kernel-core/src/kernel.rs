@@ -2213,7 +2213,9 @@ where
                 }
             })
         };
-        let mine = held.get(core).copied().unwrap_or(ItemId::MAX);
+        // This core's own, from the handle already read: indexing `held` by
+        // the core puts the array in memory for that one read.
+        let mine = Self::state_item(current);
         let mut priority = self.top_ready_priority;
         let mut decrement_top = true;
         loop {
@@ -2236,7 +2238,7 @@ where
                             pick = Some(Some(task));
                             break;
                         }
-                    } else if item == mine {
+                    } else if item == mine && !self.current_of(core).is_null() {
                         pick = Some(None);
                         break;
                     }
