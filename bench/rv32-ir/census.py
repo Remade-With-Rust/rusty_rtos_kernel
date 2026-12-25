@@ -17,6 +17,7 @@ for l in open(dis, encoding="utf-8", errors="replace"):
 marks = {a for a, (_, _, t) in ins.items() if re.search(r"csrr\s+\w+, minstret$", t)}
 tbs, cur, inside, n = {}, None, False, 0
 S = [collections.Counter() for _ in names]; L = [collections.Counter() for _ in names]; C = [collections.Counter() for _ in names]
+def short(f): return f.split('>::')[-1].split('::<')[0][-60:]
 def run(tb):
     global inside, n
     for a in tbs.get(tb, ()):
@@ -37,6 +38,6 @@ for i, r in enumerate(names):
     if pick and r != pick: continue
     t = sum(S[i].values()) or 1
     print(f"== {r}: {t} instructions (tiny corpus)")
-    for f, c in S[i].most_common(20 if pick else 6): print(f"  {c:9} {100*c/t:5.1f}%  calls={C[i][f]:<7} {f[:110]}")
+    for f, c in S[i].most_common(20 if pick else 9): print(f"  {c:9} {100*c/t:5.1f}%  calls={C[i][f]:<7} {short(f)}")
     if pick:
-        print("  -- lines"); [print(f"  {c:9} {100*c/t:5.1f}%  {s}  [{f[-50:]}]") for (s, f), c in L[i].most_common(30)]
+        print("  -- lines"); [print(f"  {c:9} {100*c/t:5.1f}%  {s}  [{short(f)}]") for (s, f), c in L[i].most_common(30)]
