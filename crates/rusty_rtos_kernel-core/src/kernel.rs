@@ -3408,9 +3408,14 @@ where
                 self.lists
                     .insert(Self::pending_ready_list(), Self::event_item(task), value)?;
             } else {
-                if self.lists.container(item)?.is_some() {
-                    let _ = self.lists.remove(item);
-                }
+                // In no event list, the C asserts here: it waits for a
+                // notification and nothing else. A task woken out of that
+                // wait by `abort_delay` that never made the call again can be
+                // in one -- still marked as waiting, blocked on a queue
+                // since -- and an item left there fails its next block half
+                // way through, with the scheduler suspended.
+                let _ = self.lists.remove(Self::event_item(task));
+                let _ = self.lists.remove(item);
                 self.add_task_to_ready_list(task)?;
                 // `configUSE_TICKLESS_IDLE`: a task that leaves the delayed
                 // list early must not leave its wake time behind as the next
@@ -4181,7 +4186,8 @@ where
     /// `vTaskSuspend`. `None` suspends the calling task.
     ///
     /// # Errors
-    /// [`Error::Gone`] for a stale handle.
+    /// [`Error::Gone`] for a stale handle, or a task that deleted itself and
+    /// has not been freed yet.
     pub fn suspend(&mut self, task: Option<TaskHandle>) -> Result<()> {
         let caller = self.cur();
         let target = task.unwrap_or(caller);
@@ -4191,11 +4197,18 @@ where
                 self.exit_critical();
                 return Err(Error::Gone);
             }
-            self.trace_task(target, |task, name| Event::TaskSuspend { task, name });
             let item = Self::state_item(target);
-            // `remove` is its own guard: it answers `NotActive` for an item
-            // in no list, and the result was discarded either way.
-            let _ = self.lists.remove(item);
+            // A live task is always in some state list. One in none has
+            // deleted itself and waits for the idle task to free its TCB
+            // (`xTasksWaitingTermination`, which here is a number in the TCB
+            // and not a list). Putting it on the suspended list would leave
+            // the item linked when the slot is reused, and the next create
+            // there would fail half way. To its callers it is deleted.
+            if self.lists.remove(item).is_err() {
+                self.exit_critical();
+                return Err(Error::Gone);
+            }
+            self.trace_task(target, |task, name| Event::TaskSuspend { task, name });
             let event = Self::event_item(target);
             if self.lists.container(event)?.is_some() {
                 let _ = self.lists.remove(event);
@@ -4400,6 +4413,11 @@ where
             let seq = self.reap_next;
             if let Ok(tcb) = self.tcbs.resolve_mut(target) {
                 tcb.reap_seq = seq;
+                // It waits for nothing any more. A slot still marked as
+                // waiting (a wait aborted and never finished) would let a
+                // notification put the task back on a ready list, there for
+                // the reaper to free it on.
+                tcb.notify_state = [NotifyState::NotWaiting; MAX_NOTIFICATION_ENTRIES];
             }
             self.reap_waiting = self.reap_waiting.wrapping_add(1);
             self.trace_task(target, |task, name| Event::TaskDelete { task, name });
@@ -5255,6 +5273,23 @@ where
             return Ok(false);
         }
         let item = Self::state_item(holder);
+        // The giver is the holder, and the holder is running: the C asserts
+        // it (`pxTCB == pxCurrentTCB`) and this kernel does not refuse the
+        // give. But a holder that is not this task may be BLOCKED, and moving
+        // it to a ready list would wake it early with its event item still on
+        // the list it waits in. It drops the priority where it is.
+        if holder != self.cur()
+            && self.lists.container(item) != Ok(Some(Self::ready_list(priority)))
+        {
+            self.trace_task(holder, |task, name| Event::TaskPriorityDisinherit {
+                task,
+                name,
+                priority: Self::priority_value(base),
+            });
+            self.set_task_priority(holder, base)?;
+            self.set_event_priority_value(holder, base)?;
+            return Ok(false);
+        }
         if self.lists.remove(item).is_err() {
             return Ok(false);
         }

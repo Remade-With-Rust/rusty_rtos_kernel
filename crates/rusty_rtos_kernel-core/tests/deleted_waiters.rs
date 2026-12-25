@@ -13,7 +13,8 @@ use hammer::{Counting, K, TestPort};
 use rusty_rtos_core::error::Error;
 use rusty_rtos_core::handle::TaskHandle;
 use rusty_rtos_core::isr::Woken;
-use rusty_rtos_kernel_core::Wait;
+use rusty_rtos_kernel_core::kernel::NotifyAction;
+use rusty_rtos_kernel_core::{TaskState, Wait};
 
 fn switch_to(k: &mut K, task: TaskHandle) {
     for _ in 0..50 {
@@ -155,4 +156,89 @@ fn a_member_of_a_deleted_set_may_join_another() {
     assert_eq!(k.queue_add_to_set(q, other), Ok(false));
     k.queue_delete(set).unwrap();
     assert_eq!(k.queue_add_to_set(q, other), Ok(true));
+}
+
+#[test]
+fn a_task_that_deleted_itself_cannot_be_suspended() {
+    let (mut k, hi, lo) = two();
+    k.task_delete(None).unwrap();
+    switch_to(&mut k, lo);
+    // The idle task has not run, so `hi` still has its slot.
+    assert_eq!(k.suspend(Some(hi)), Err(Error::Gone));
+    balanced(&k);
+    k.resume(hi).unwrap();
+    assert_eq!(k.current(), lo, "nor brought back");
+    k.check_tasks_waiting_termination();
+
+    let next = k.create_task("next", 1).unwrap();
+    balanced(&k);
+    assert_eq!(next.index(), hi.index(), "the slot is the same one");
+    k.suspend(Some(lo)).unwrap();
+    switch_to(&mut k, next);
+}
+
+#[test]
+fn a_notification_leaves_no_event_item_behind() {
+    let (mut k, hi, lo) = two();
+    let q = k.queue_create(1).unwrap();
+    // A wait aborted and never finished: the slot still says "waiting".
+    assert_eq!(k.notify_take(0, true, 50), Ok(Wait::Blocked));
+    switch_to(&mut k, lo);
+    k.abort_delay(hi).unwrap();
+    switch_to(&mut k, hi);
+    // The task blocks on a queue instead, and a notification wakes it.
+    assert_eq!(k.queue_receive(q, 50), Ok(Wait::Blocked));
+    switch_to(&mut k, lo);
+    k.notify(hi, 0, 0, NotifyAction::Increment).unwrap();
+    switch_to(&mut k, hi);
+    // It was still on the queue's list, and could not block again.
+    let other = k.queue_create(1).unwrap();
+    assert_eq!(k.queue_receive(other, 50), Ok(Wait::Blocked));
+    balanced(&k);
+}
+
+#[test]
+fn a_notification_does_not_revive_a_task_that_deleted_itself() {
+    let (mut k, hi, lo) = two();
+    assert_eq!(k.notify_take(0, true, 50), Ok(Wait::Blocked));
+    switch_to(&mut k, lo);
+    k.abort_delay(hi).unwrap();
+    switch_to(&mut k, hi);
+    k.task_delete(None).unwrap();
+    switch_to(&mut k, lo);
+    k.notify(hi, 0, 0, NotifyAction::Increment).unwrap();
+    assert_eq!(k.current(), lo);
+    k.check_tasks_waiting_termination();
+    let next = k.create_task("next", 1).unwrap();
+    balanced(&k);
+    assert_eq!(next.index(), hi.index());
+}
+
+#[test]
+fn a_give_by_another_task_does_not_wake_a_blocked_holder() {
+    let (mut k, hi, lo) = two();
+    let m = k.mutex_create().unwrap();
+    let q = k.queue_create(1).unwrap();
+    k.suspend(Some(hi)).unwrap();
+    switch_to(&mut k, lo);
+    // `lo` holds the mutex and `hi` wants it, so `lo` inherits; then `lo`
+    // blocks on a queue, holding it.
+    assert_eq!(k.semaphore_take(m, 0), Ok(Wait::Ready(())));
+    k.resume(hi).unwrap();
+    switch_to(&mut k, hi);
+    assert_eq!(k.semaphore_take(m, 50), Ok(Wait::Blocked));
+    switch_to(&mut k, lo);
+    assert_eq!(k.priority_of(None), Ok(3));
+    assert_eq!(k.queue_receive(q, 90), Ok(Wait::Blocked));
+
+    let third = k.create_task("third", 1).unwrap();
+    switch_to(&mut k, third);
+    let _ = k.semaphore_give(m).unwrap();
+    assert_eq!(k.priority_of(Some(lo)), Ok(2), "the inheritance is over");
+    assert_eq!(k.state_of(lo), Ok(TaskState::Blocked), "and it still waits");
+    let _ = k.queue_send(q, 1, 0).unwrap();
+    k.suspend(Some(hi)).unwrap();
+    switch_to(&mut k, lo);
+    assert_eq!(k.queue_receive(q, 90), Ok(Wait::Ready(1)));
+    balanced(&k);
 }
