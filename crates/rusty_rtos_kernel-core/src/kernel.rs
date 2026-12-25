@@ -4630,7 +4630,12 @@ where
                 name,
                 priority: Self::priority_value(new_priority),
             });
-            let base = self.tcbs.resolve(target)?.base_priority;
+            // Both read here, before the writes and the list edits: after
+            // those LLVM has to find the TCB again for every field.
+            let (base, used_on_entry) = {
+                let tcb = self.tcbs.resolve(target)?;
+                (tcb.base_priority, tcb.priority)
+            };
             // SMP (`vTaskPrioritySet`): raising readies a contender anywhere
             // (`taskYIELD_ANY_CORE`); lowering a RUNNING task yields the core
             // running it (`taskYIELD_TASK_CORE`), which may not be this one.
@@ -4648,15 +4653,14 @@ where
                 } else if target == self.cur() {
                     yield_required = true;
                 }
-                let used_on_entry = self.tcbs.resolve(target)?.priority;
-                {
-                    let tcb = self.tcbs.resolve(target)?;
-                    let raise = tcb.base_priority == tcb.priority || new_priority > tcb.priority;
-                    if raise {
-                        self.set_task_priority(target, new_priority)?;
-                    }
-                    self.tcbs.resolve_mut(target)?.base_priority = new_priority;
-                }
+                // An inherited priority is kept unless the new one is above it.
+                let priority = if base == used_on_entry || new_priority > used_on_entry {
+                    self.set_task_priority(target, new_priority)?;
+                    new_priority
+                } else {
+                    used_on_entry
+                };
+                self.tcbs.resolve_mut(target)?.base_priority = new_priority;
                 // "Only reset the event list item value if the value is not
                 // being used for anything else" (taskEVENT_LIST_ITEM_VALUE_IN_USE).
                 self.set_event_priority_value(target, new_priority)?;
@@ -4675,8 +4679,7 @@ where
                         if let Some(core) = smp_yield_core {
                             self.yield_core(core);
                         } else if smp_yield_for {
-                            let now = self.tcbs.resolve(target)?.priority;
-                            self.yield_for_task(target, now);
+                            self.yield_for_task(target, priority);
                         }
                         if self.pending_here() {
                             self.port_yield();
