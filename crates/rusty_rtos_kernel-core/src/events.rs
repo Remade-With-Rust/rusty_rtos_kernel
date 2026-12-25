@@ -279,14 +279,16 @@ where
     }
 
     /// The group's handle is `pvParameter1` and the bits are
-    /// `ulParameter2`, exactly as the C passes them.
+    /// `ulParameter2`, exactly as the C passes them. The WHOLE handle: the
+    /// index alone names whatever group has the slot by the time the daemon
+    /// runs, which may not be the one the interrupt was given.
     fn pend_group_call(
         &mut self,
         function: u16,
         group: EventGroupHandle,
         bits: u32,
     ) -> Result<(bool, Woken)> {
-        self.timer_pend_function_call_from_isr(function, u64::from(group.index()), u64::from(bits))
+        self.timer_pend_function_call_from_isr(function, u64::from(group.to_raw()), u64::from(bits))
     }
 
     /// The daemon task's half of those two: `vEventGroupSetBitsCallback`
@@ -294,7 +296,8 @@ where
     ///
     /// A [`TickHook::pended`] implementation routes [`PENDED_SET_BITS`] and
     /// [`PENDED_CLEAR_BITS`] here; every other `function` is the
-    /// application's own.
+    /// application's own. `param1` is the group's handle as
+    /// [`Handle::to_raw`](rusty_rtos_core::handle::Handle::to_raw) spells it.
     ///
     /// # Errors
     /// [`Error::Gone`] when the group has been deleted since.
@@ -304,9 +307,10 @@ where
         param1: u64,
         param2: u64,
     ) -> Result<()> {
-        let Some(group) = self.groups.handle_at(param1 as u16) else {
-            return Err(Error::Gone);
-        };
+        let group = EventGroupHandle::from_raw(param1 as u32);
+        // Every function is refused for a group that is gone, the
+        // application's own numbers included, as it always was.
+        self.groups.resolve(group)?;
         let bits = param2 as u32;
         match function {
             PENDED_SET_BITS => {
@@ -547,6 +551,7 @@ where
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use rusty_rtos_core::config::Config;
+    use rusty_rtos_core::error::Error;
     use rusty_rtos_core::hooks::NoTickHook;
 
     use crate::events::{PENDED_CLEAR_BITS, PENDED_SET_BITS};
@@ -921,7 +926,7 @@ mod tests {
         );
 
         // The daemon's half, which is what `TickHook::pended` routes to.
-        k.event_group_pended_call(PENDED_SET_BITS, u64::from(g.index()), 0b0101)
+        k.event_group_pended_call(PENDED_SET_BITS, u64::from(g.to_raw()), 0b0101)
             .expect("the daemon runs the callback");
         assert_eq!(k.event_group_bits(g), Ok(0b0101));
     }
@@ -942,7 +947,7 @@ mod tests {
             "and nothing is cleared yet"
         );
 
-        k.event_group_pended_call(PENDED_CLEAR_BITS, u64::from(g.index()), 0b0101)
+        k.event_group_pended_call(PENDED_CLEAR_BITS, u64::from(g.to_raw()), 0b0101)
             .expect("the daemon runs the callback");
         assert_eq!(k.event_group_bits(g), Ok(0b1010));
     }
@@ -972,15 +977,36 @@ mod tests {
     fn a_pended_call_for_a_deleted_group_is_an_error() {
         let mut k = started();
         let g = k.event_group_create().expect("a group");
-        let index = u64::from(g.index());
+        let raw = u64::from(g.to_raw());
         k.event_group_delete(g).expect("delete");
 
         assert!(
-            k.event_group_pended_call(PENDED_SET_BITS, index, 0b0001)
+            k.event_group_pended_call(PENDED_SET_BITS, raw, 0b0001)
                 .is_err(),
             "the slot is empty and the daemon must not write into it"
         );
     }
+
+    /// Nor may it write into the group that has the slot NOW. The interrupt
+    /// handed over the slot's index and not its handle, so a set for a
+    /// deleted group landed in whichever group was created next.
+    #[test]
+    fn a_pended_call_does_not_reach_the_next_group_in_the_slot() {
+        let mut k = started();
+        let old = k.event_group_create().expect("a group");
+        assert!(k.event_group_set_bits_from_isr(old, 0b0001).expect("isr").0);
+        k.event_group_delete(old).expect("delete");
+        let new = k.event_group_create().expect("another");
+        assert_eq!(old.index(), new.index(), "the slot is the same one");
+
+        let Ok(Wait::Ready(Some(m))) = k.timer_receive_command(0) else {
+            panic!("the call is not queued");
+        };
+        let done = k.event_group_pended_call(m.function, m.param1, m.value);
+        assert_eq!(done, Err(Error::Gone));
+        assert_eq!(k.event_group_bits(new), Ok(0));
+    }
+
     /// `xEventGroupSync` when the rendezvous completes on the spot.
     ///
     /// ```c
