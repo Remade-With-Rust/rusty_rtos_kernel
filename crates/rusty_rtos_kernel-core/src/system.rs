@@ -21,7 +21,8 @@
 //! `TASKS`, `ITEMS`, `LISTS`, `QUEUES`, `SLOTS` — are *computed from the
 //! declaration* rather than picked by hand and rounded up. `SLOTS` is the
 //! sum of the declared queue lengths, not a guess; `TASKS` is what you
-//! declared plus the two the kernel makes for itself. A kernel sized this
+//! declared plus the two the kernel makes for itself, and the timer daemon's
+//! command queue is counted into `QUEUES` and `SLOTS` the same way. A kernel sized this
 //! way holds exactly the system and nothing else, and
 //! `blinky::Kernel::<..>::SIZE` is a number you can put in a footprint
 //! table rather than an allowance you hope covers it.
@@ -33,8 +34,8 @@
 //! | how a create fails | why it cannot here |
 //! |---|---|
 //! | the task arena is full | `TASKS` **is** the declared count plus the kernel's two |
-//! | the queue arena is full | `QUEUES` **is** the declared count |
-//! | the item slots are exhausted | `SLOTS` **is** the sum of the declared lengths |
+//! | the queue arena is full | `QUEUES` **is** the declared count plus the kernel's one |
+//! | the item slots are exhausted | `SLOTS` **is** the sum of the declared lengths plus the kernel's queue |
 //! | a list is missing | `LISTS` is `lists_for` over the same numbers |
 //! | the priority is out of range | a `const` assertion per task, so it is a **compile error** |
 //!
@@ -216,11 +217,13 @@ macro_rules! system {
             /// Room for every declared task plus the idle task and the
             /// timer daemon, and for nothing else.
             pub const TASKS: usize = APP_TASKS + $crate::OVERHEAD_TASKS;
-            /// The declared queues, and no spare.
-            pub const QUEUES: usize = 0usize $(+ { let _ = $qlen; 1usize })*;
-            /// The sum of the declared queue lengths: every slot is spoken
-            /// for and none is spare.
-            pub const SLOTS: usize = 0usize $(+ $qlen)*;
+            /// The declared queues and the timer daemon's command queue,
+            /// which `start_scheduler` creates; no spare.
+            pub const QUEUES: usize =
+                0usize $(+ { let _ = $qlen; 1usize })* + $crate::OVERHEAD_QUEUES;
+            /// The sum of the declared queue lengths and the command
+            /// queue's: every slot is spoken for and none is spare.
+            pub const SLOTS: usize = 0usize $(+ $qlen)* + TIMER_CMDS;
             /// Software timers. Not declared yet; a system that wants them
             /// sizes its own kernel.
             pub const TIMERS: usize = 0;
@@ -574,10 +577,7 @@ pub(crate) mod tests {
 
     /// Both declarations build what they declare.
     ///
-    /// The tests that matter below start a scheduler, and `System::build` and
-    /// a started scheduler cannot both have the one queue slot a declaration
-    /// reserves -- `system!` sizes `QUEUES` with "no spare", and the timer
-    /// daemon needs it. So they create the one task they need by hand, and
+    /// The tests that matter below create the one task they need by hand, so
     /// this is where the generated builders are exercised.
     #[test]
     fn both_tickless_declarations_build_what_they_declare() {
@@ -1277,15 +1277,15 @@ pub(crate) mod tests {
     fn the_geometry_is_derived_from_the_declaration() {
         assert_eq!(demo::APP_TASKS, 2, "the two declared tasks");
         assert_eq!(demo::TASKS, 4, "plus the idle task and the timer daemon");
-        assert_eq!(demo::QUEUES, 2, "the two declared queues");
-        assert_eq!(demo::SLOTS, 13, "10 + 3, the declared lengths and no spare");
+        assert_eq!(demo::QUEUES, 3, "the two declared, plus the timer queue");
+        assert_eq!(demo::SLOTS, 14, "10 + 3 declared, plus one timer command");
         // `ITEMS` is the SLOT count now, not the item count: two list items
-        // per task (8), plus one end-marker node per list (14), rounded up
-        // to a power of two. 22 -> 32.
+        // per task (8), plus one end-marker node per list (16), rounded up
+        // to a power of two. 24 -> 32.
         assert_eq!(
             demo::ITEMS,
             32,
-            "8 items + 14 markers, rounded to a power of two"
+            "8 items + 16 markers, rounded to a power of two"
         );
         assert_eq!(
             demo::ITEMS,
@@ -1293,15 +1293,15 @@ pub(crate) mod tests {
             "and it is derived, not written by hand"
         );
         // The slack is the price of the mask, and it is worth being able to
-        // see: this configuration carries 10 spare nodes.
+        // see: this configuration carries 8 spare nodes.
         assert_eq!(
             demo::ITEMS - demo::LISTS,
-            18,
-            "item capacity: 8 needed, 18 available"
+            16,
+            "item capacity: 8 needed, 16 available"
         );
         assert_eq!(
             demo::LISTS,
-            crate::lists_for(TestConfig::MAX_PRIORITIES, 2, 0),
+            crate::lists_for(TestConfig::MAX_PRIORITIES, 3, 0),
             "a ready list per priority, the fixed six, and two per queue"
         );
     }
@@ -1383,14 +1383,16 @@ pub(crate) mod tests {
 
     /// **The slot count is exact, and the exactness is load-bearing.**
     ///
-    /// `SLOTS` is the sum of the declared lengths, so filling every
-    /// declared queue to its declared length uses the arena to the last
-    /// slot and no further. A geometry that was rounded up would pass a
-    /// weaker version of this; this one would fail if `SLOTS` were 12.
+    /// `SLOTS` is the sum of the declared lengths and the timer queue's, so
+    /// filling every declared queue in a STARTED system uses the arena to
+    /// the last slot and no further. A geometry that was rounded up would
+    /// pass a weaker version of this; this one would fail if `SLOTS` were 13.
     #[test]
     fn every_declared_slot_is_usable_and_there_is_not_one_spare() {
         let mut k = kernel();
         let mut system = demo::System::build(&mut k).expect("nothing here can fail");
+        k.start_scheduler()
+            .expect("the daemon's queue has its place");
         for i in 0..10u16 {
             assert!(
                 matches!(system.data.send(&mut k, i, 0), Sent::Ok),
@@ -1406,7 +1408,35 @@ pub(crate) mod tests {
         // Both are now exactly full, which is `SLOTS` exactly consumed.
         assert!(matches!(system.data.send(&mut k, 99, 0), Sent::Full(99)));
         assert!(matches!(system.marks.send(&mut k, 9, 0), Sent::Full(9)));
-        assert_eq!(demo::SLOTS, 13);
+        assert_eq!(demo::SLOTS, 14);
+        assert!(k.queue_create(1).is_err(), "nor one queue");
+    }
+
+    /// **What is built can be started**, which is the README's own example.
+    ///
+    /// The declaration counted its own queues and not the one
+    /// `start_scheduler` makes, so `build` filled both arenas and the start
+    /// answered `Full`, in every system the macro ever declared.
+    #[test]
+    fn a_declared_system_starts_after_it_is_built() {
+        let mut k = kernel();
+        let mut system = demo::System::build(&mut k).expect("nothing here can fail");
+        let started = k.start_scheduler().expect("start");
+        assert!(matches!(system.data.send(&mut k, 42, 0), Sent::Ok));
+        assert!(k.queue_spaces_available(started.timer_queue).is_ok());
+
+        // Nothing declared but a task: the daemon still gets its queue.
+        let mut k =
+            lone::Kernel::<TestPort, NoTrace, NoTickHook>::new(TestPort::default(), NoTrace)
+                .expect("the geometry adds up");
+        lone::System::build(&mut k).expect("one task");
+        k.start_scheduler().expect("start");
+    }
+
+    crate::system! {
+        mod lone use TestConfig;
+        tasks { only: 1 }
+        queues { }
     }
 
     // ---- plan P5: the tickless thresholds -----------------------------------
