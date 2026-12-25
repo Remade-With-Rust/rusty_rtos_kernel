@@ -819,11 +819,14 @@ where
     /// The queue took the index, so the message it points at belongs to the
     /// queue until the daemon reads it.
     fn commit_timer_message(&mut self) {
-        self.timer_message_next = self
-            .timer_message_next
-            .saturating_add(1)
-            .checked_rem(C::TIMER_QUEUE_LENGTH)
-            .unwrap_or(0);
+        // The slot is below the length, so one past it wraps or is itself:
+        // a compare, where a remainder by ten is a multiply and seven more.
+        let next = self.timer_message_next.saturating_add(1);
+        self.timer_message_next = if next >= C::TIMER_QUEUE_LENGTH {
+            0
+        } else {
+            next
+        };
     }
 
     /// `uxQueueSpacesAvailable( xTimerQueue ) > 0`, without its critical
