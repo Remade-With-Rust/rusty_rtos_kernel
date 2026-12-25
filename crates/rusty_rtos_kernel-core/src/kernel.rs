@@ -4556,9 +4556,19 @@ where
     /// found a task waiting -- which is rare, and the arena is small.
     fn reap_head(&self) -> Option<TaskHandle> {
         let mut head: Option<(u32, TaskHandle)> = None;
+        // Every waiting task has been seen once `reap_waiting` of them have,
+        // and with one waiting -- a task that exits, then an idle pass -- that
+        // is the first one met.
+        let mut left = self.reap_waiting;
         for (task, tcb) in self.tcbs.iter() {
-            if tcb.reap_seq != 0 && head.is_none_or(|(seq, _)| tcb.reap_seq < seq) {
-                head = Some((tcb.reap_seq, task));
+            if tcb.reap_seq != 0 {
+                if head.is_none_or(|(seq, _)| tcb.reap_seq < seq) {
+                    head = Some((tcb.reap_seq, task));
+                }
+                left = left.wrapping_sub(1);
+                if left == 0 {
+                    break;
+                }
             }
         }
         head.map(|(_, task)| task)
