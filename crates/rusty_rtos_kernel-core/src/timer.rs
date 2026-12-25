@@ -980,12 +980,14 @@ where
         // `add_current_task_to_delayed_list`.
         let _ = self.lists.unlink(item);
         self.lists.set_value(item, expiry)?;
-        let period = self
-            .timers
-            .resolve(timer)
-            .map(|t| t.period.get())
-            .unwrap_or(1);
         if expiry <= now {
+            // Read here and not before: a timer whose expiry is still ahead,
+            // which is nearly all of them, never asks for its period.
+            let period = self
+                .timers
+                .resolve(timer)
+                .map(|t| t.period.get())
+                .unwrap_or(1);
             if now.wrapping_sub(command_time) & Self::MAX_DELAY >= period {
                 return Ok(true);
             }
