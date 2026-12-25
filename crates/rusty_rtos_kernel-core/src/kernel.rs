@@ -3036,43 +3036,7 @@ where
         let caller = self.cur();
         let state = self.notify_state_of(caller, index);
         if state != NotifyState::Received && ticks > 0 && !self.notify_blocked(caller) {
-            self.suspend_all();
-            self.enter_critical();
-            let mut should_block = false;
-            if self.notify_state_of(caller, index) != NotifyState::Received {
-                if let Ok(tcb) = self.tcbs.resolve_mut(caller) {
-                    if let Some(slot) = tcb.notified.get_mut(index) {
-                        *slot &= !clear_on_entry;
-                    }
-                    if let Some(slot) = tcb.notify_state.get_mut(index) {
-                        *slot = NotifyState::Waiting;
-                    }
-                }
-                should_block = true;
-            }
-            self.exit_critical();
-            if should_block {
-                let tick = self.tick;
-                self.note_exits();
-                self.trace_task(caller, |task, name| Event::TaskNotifyWaitBlock {
-                    task,
-                    name,
-                    index,
-                });
-                let _ = tick;
-                self.add_current_task_to_delayed_list(ticks, true)?;
-            }
-            let already_yielded = self.resume_all();
-            if should_block && !already_yielded {
-                if self.cur() == caller {
-                    self.port_yield();
-                } else {
-                    self.owe_yield(caller);
-                }
-            }
-            // The C blocks here; this kernel comes back and is called again.
-            self.set_notify_blocked(caller, true);
-            return Ok(Wait::Blocked);
+            return self.notify_wait_block(caller, index, clear_on_entry, ticks);
         }
         self.enter_critical();
         self.note_exits();
@@ -3100,6 +3064,55 @@ where
         }
         self.exit_critical();
         Ok(Wait::Ready((received, value)))
+    }
+
+    /// The half of `notify_wait` that waits, out of line for the reason
+    /// `notify_take_block` is.
+    #[inline(never)]
+    fn notify_wait_block(
+        &mut self,
+        caller: TaskHandle,
+        index: usize,
+        clear_on_entry: u32,
+        ticks: u64,
+    ) -> Result<Wait<(bool, u32)>> {
+        self.suspend_all();
+        self.enter_critical();
+        let mut should_block = false;
+        if self.notify_state_of(caller, index) != NotifyState::Received {
+            if let Ok(tcb) = self.tcbs.resolve_mut(caller) {
+                if let Some(slot) = tcb.notified.get_mut(index) {
+                    *slot &= !clear_on_entry;
+                }
+                if let Some(slot) = tcb.notify_state.get_mut(index) {
+                    *slot = NotifyState::Waiting;
+                }
+            }
+            should_block = true;
+        }
+        self.exit_critical();
+        if should_block {
+            let tick = self.tick;
+            self.note_exits();
+            self.trace_task(caller, |task, name| Event::TaskNotifyWaitBlock {
+                task,
+                name,
+                index,
+            });
+            let _ = tick;
+            self.add_current_task_to_delayed_list(ticks, true)?;
+        }
+        let already_yielded = self.resume_all();
+        if should_block && !already_yielded {
+            if self.cur() == caller {
+                self.port_yield();
+            } else {
+                self.owe_yield(caller);
+            }
+        }
+        // The C blocks here; this kernel comes back and is called again.
+        self.set_notify_blocked(caller, true);
+        Ok(Wait::Blocked)
     }
 
     /// `ulTaskGenericNotifyTake`: the notification used as a lightweight
@@ -3141,40 +3154,7 @@ where
         }
         let caller = self.cur();
         if self.notified_value_of(caller, index) == 0 && ticks > 0 && !self.notify_blocked(caller) {
-            self.suspend_all();
-            self.enter_critical();
-            let mut should_block = false;
-            // Re-checked inside the section, as the C does: a notify from
-            // an ISR between the two reads would otherwise be lost.
-            if self.notified_value_of(caller, index) == 0 {
-                if let Ok(tcb) = self.tcbs.resolve_mut(caller) {
-                    if let Some(slot) = tcb.notify_state.get_mut(index) {
-                        *slot = NotifyState::Waiting;
-                    }
-                }
-                should_block = true;
-            }
-            self.exit_critical();
-            if should_block {
-                // The C traces BEFORE it adds itself to the delayed list.
-                self.note_exits();
-                self.trace_task(caller, |task, name| Event::TaskNotifyTakeBlock {
-                    task,
-                    name,
-                    index,
-                });
-                self.add_current_task_to_delayed_list(ticks, true)?;
-            }
-            let already_yielded = self.resume_all();
-            if should_block && !already_yielded {
-                if self.cur() == caller {
-                    self.port_yield();
-                } else {
-                    self.owe_yield(caller);
-                }
-            }
-            self.set_notify_blocked(caller, true);
-            return Ok(Wait::Blocked);
+            return self.notify_take_block(caller, index, ticks);
         }
         self.enter_critical();
         self.note_exits();
@@ -3216,6 +3196,54 @@ where
         }
         self.exit_critical();
         Ok(Wait::Ready(value))
+    }
+
+    /// The half of `notify_take` that waits.
+    ///
+    /// Out of line, and returning what its caller returns: the call is then the
+    /// last thing `notify_take` does, and a take that finds its count needs no
+    /// frame of its own.
+    #[inline(never)]
+    fn notify_take_block(
+        &mut self,
+        caller: TaskHandle,
+        index: usize,
+        ticks: u64,
+    ) -> Result<Wait<u32>> {
+        self.suspend_all();
+        self.enter_critical();
+        let mut should_block = false;
+        // Re-checked inside the section, as the C does: a notify from
+        // an ISR between the two reads would otherwise be lost.
+        if self.notified_value_of(caller, index) == 0 {
+            if let Ok(tcb) = self.tcbs.resolve_mut(caller) {
+                if let Some(slot) = tcb.notify_state.get_mut(index) {
+                    *slot = NotifyState::Waiting;
+                }
+            }
+            should_block = true;
+        }
+        self.exit_critical();
+        if should_block {
+            // The C traces BEFORE it adds itself to the delayed list.
+            self.note_exits();
+            self.trace_task(caller, |task, name| Event::TaskNotifyTakeBlock {
+                task,
+                name,
+                index,
+            });
+            self.add_current_task_to_delayed_list(ticks, true)?;
+        }
+        let already_yielded = self.resume_all();
+        if should_block && !already_yielded {
+            if self.cur() == caller {
+                self.port_yield();
+            } else {
+                self.owe_yield(caller);
+            }
+        }
+        self.set_notify_blocked(caller, true);
+        Ok(Wait::Blocked)
     }
 
     /// `xTaskGetHandle`: the task registered under `name`.
