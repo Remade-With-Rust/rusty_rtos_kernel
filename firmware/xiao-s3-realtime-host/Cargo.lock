@@ -10,18 +10,18 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "rusty_rtos_core"
-version = "0.2.1"
+version = "0.2.8"
 
 [[package]]
 name = "rusty_rtos_kernel-core"
-version = "0.2.1"
+version = "0.3.4"
 dependencies = [
  "rusty_rtos_core",
 ]
 
 [[package]]
 name = "rusty_rtos_port-host"
-version = "0.2.1"
+version = "0.3.3"
 dependencies = [
  "libc",
  "rusty_rtos_core",
