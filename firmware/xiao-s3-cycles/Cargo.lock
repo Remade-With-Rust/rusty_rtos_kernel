@@ -1178,20 +1178,29 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty_rtos_core"
-version = "0.1.0"
+version = "0.2.8"
 
 [[package]]
 name = "rusty_rtos_kernel-core"
-version = "0.1.0"
+version = "0.3.4"
 dependencies = [
  "rusty_rtos_core",
 ]
 
 [[package]]
 name = "rusty_rtos_port-core"
-version = "0.1.0"
+version = "0.3.3"
 dependencies = [
  "rusty_rtos_core",
+]
+
+[[package]]
+name = "rusty_rtos_port-xtensa"
+version = "0.3.3"
+dependencies = [
+ "rusty_rtos_core",
+ "xtensa-lx 0.12.0",
+ "xtensa-lx-rt",
 ]
 
 [[package]]
@@ -1507,6 +1516,7 @@ dependencies = [
  "rusty_rtos_core",
  "rusty_rtos_kernel-core",
  "rusty_rtos_port-core",
+ "rusty_rtos_port-xtensa",
  "xtensa-lx 0.12.0",
 ]
 
