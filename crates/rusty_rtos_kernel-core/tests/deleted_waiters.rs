@@ -242,3 +242,26 @@ fn a_give_by_another_task_does_not_wake_a_blocked_holder() {
     assert_eq!(k.queue_receive(q, 90), Ok(Wait::Ready(1)));
     balanced(&k);
 }
+
+#[test]
+fn a_task_deleted_before_its_create_finished_leaves_no_section_open() {
+    let (mut k, hi, lo) = two();
+    let before = k.task_count();
+    assert_eq!(k.notify_take(0, true, 50), Ok(Wait::Blocked));
+    switch_to(&mut k, lo);
+    // The interrupt's yield is taken inside `lo`'s create, so `hi` runs while
+    // the new task is on no list yet, and deletes it.
+    let _ = k
+        .notify_from_isr(hi, 0, 0, NotifyAction::Increment)
+        .unwrap();
+    let half_made = k.create_task("new", 1).unwrap();
+    assert_eq!(k.current(), hi, "the create was interrupted");
+    k.task_delete(Some(half_made)).unwrap();
+
+    // `lo` resumes in the middle of the create, for a task that is gone.
+    k.suspend(Some(hi)).unwrap();
+    switch_to(&mut k, lo);
+    while k.resume_pending() {}
+    balanced(&k);
+    assert_eq!(k.task_count(), before);
+}

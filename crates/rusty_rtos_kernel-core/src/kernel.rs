@@ -1805,9 +1805,13 @@ where
                 name,
                 priority: Self::priority_value(priority),
             });
-            self.add_task_to_ready_list(task)?;
         }
+        // The creator can be switched out before this runs, and the new task
+        // deleted meanwhile. The handle is then stale: close the section before
+        // saying so. The count above stays, the delete has already taken it off.
+        let readied = self.add_task_to_ready_list(task);
         self.exit_critical();
+        readied?;
         if C::NUMBER_OF_CORES > 1 {
             // taskYIELD_ANY_CORE_IF_USING_PREEMPTION( pxNewTCB ): the new task
             // may displace this core's task or another core's.
