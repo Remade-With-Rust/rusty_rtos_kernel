@@ -125,6 +125,12 @@ pub const OVERHEAD_LISTS: usize = 6;
 /// tasks needs room for `n + OVERHEAD_TASKS`.
 pub const OVERHEAD_TASKS: usize = 2;
 
+/// The queues a kernel creates for itself: the timer daemon's command queue,
+/// which `start_scheduler` makes (`xTimerCreateTimerTask`). It is
+/// `Config::TIMER_QUEUE_LENGTH` items long, so a system whose own queues hold
+/// `n` items needs `n + TIMER_QUEUE_LENGTH` slots.
+pub const OVERHEAD_QUEUES: usize = 1;
+
 /// The names a scenario or a port wants in scope.
 pub mod prelude {
     pub use crate::kernel::{Kernel, StartHandles, TaskState};

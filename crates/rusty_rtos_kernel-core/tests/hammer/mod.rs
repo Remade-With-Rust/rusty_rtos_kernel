@@ -38,6 +38,14 @@ pub struct TestPort {
     in_isr: core::cell::Cell<bool>,
 }
 
+impl TestPort {
+    /// How many critical sections are open. Zero between calls, whatever a
+    /// call answered: one left open is interrupts masked for ever.
+    pub fn nesting(&self) -> u32 {
+        self.nesting.get()
+    }
+}
+
 impl Port for TestPort {
     fn yield_now(&self) {}
     fn yield_from_isr(&self, _woken: Woken) {}
@@ -289,7 +297,14 @@ pub fn hammer<E: Entropy>(entropy: E, calls: u32) -> Worked {
     let mut out = [0_u8; 64];
 
     for _ in 0..calls {
+        // The idle task makes any call but never one that blocks, suspends or
+        // deletes it: FreeRTOS's one rule for it, because then there is
+        // nothing to switch to. Without the rule the "running" task here was
+        // soon a blocked one that went on making calls, which no hardware
+        // can do, and nothing after that said anything about the kernel.
+        let idling = k.current() == started.idle;
         let ticks = rng.ticks();
+        let ticks = if idling { 0 } else { ticks };
         let task = rng.task(tasks.all());
         let queue = rng.queue(queues.all());
         let buffer = rng.buffer(buffers.all());
@@ -299,7 +314,8 @@ pub fn hammer<E: Entropy>(entropy: E, calls: u32) -> Worked {
         let value = rng.next();
         let length = rng.below(80) as usize;
 
-        match rng.below(53) {
+        let op = rng.below(53);
+        match op {
             0 => {
                 if let Ok(t) = k.create_task("h", rng.below(300) as u8) {
                     tasks.push(t);
@@ -400,7 +416,10 @@ pub fn hammer<E: Entropy>(entropy: E, calls: u32) -> Worked {
                 let _ = k.delay(ticks);
             }
             27 => {
-                let _ = k.suspend(if rng.below(2) == 0 { None } else { Some(task) });
+                let target = if rng.below(2) == 0 { None } else { Some(task) };
+                if target.unwrap_or(k.current()) != started.idle {
+                    let _ = k.suspend(target);
+                }
             }
             28 => {
                 let _ = k.resume(task);
@@ -512,7 +531,8 @@ pub fn hammer<E: Entropy>(entropy: E, calls: u32) -> Worked {
         // A handful of calls that take no arguments worth randomising, plus
         // the tick itself, so the kernel keeps moving rather than sitting
         // in whatever state the last call left it.
-        match rng.below(10) {
+        let then = rng.below(10);
+        match then {
             0 => k.tick_from_isr(),
             1 => {
                 let _ = k.resume_pending();
@@ -524,6 +544,12 @@ pub fn hammer<E: Entropy>(entropy: E, calls: u32) -> Worked {
             }
             4 => k.idle_hook_tick(),
             5 => {
+                // The call above may have switched to the idle task.
+                let ticks = if k.current() == started.idle {
+                    0
+                } else {
+                    ticks
+                };
                 let _ = k.notify_wait(index, value as u32, (value >> 32) as u32, ticks);
             }
             6 => {
@@ -539,6 +565,40 @@ pub fn hammer<E: Entropy>(entropy: E, calls: u32) -> Worked {
                 let _ = k.stream_buffer_delete(buffer);
             }
         }
+
+        // The deletes, the reaper and the two-phase tick. Chosen from bits of
+        // `value` and not from a draw of their own, so every saved fuzz input
+        // still spells the calls it was saved for, with these in between.
+        let extra = (value >> 48) % 48;
+        match extra {
+            0 if task != started.idle => {
+                let _ = k.task_delete(Some(task));
+            }
+            1 if k.current() != started.idle => {
+                let _ = k.task_delete(None);
+            }
+            2 => {
+                let _ = k.queue_delete(queue);
+            }
+            3 => {
+                k.check_tasks_waiting_termination();
+            }
+            4 => {
+                // A sleep of a sane length: nothing here makes the daemon
+                // block, so a jump of four billion ticks is four billion
+                // reloads of a one-tick timer, one by one, as in the C.
+                k.step_tick(value % 1_000);
+            }
+            _ => {}
+        }
+
+        // Whatever the calls answered, they are over: a section left open is
+        // interrupts masked for ever, and a scheduler left suspended never
+        // switches again. Both were reachable through an early return.
+        // The three numbers name the arms above that ran.
+        let at = (op, then, extra);
+        assert_eq!(k.port().nesting(), 0, "{at:?} left a critical section open");
+        assert_eq!(k.scheduler_suspended(), 0, "{at:?} left it suspended");
     }
     Worked {
         traced: k.trace().0,

@@ -99,7 +99,7 @@ from the pinned FreeRTOS V11.3.1 `tasks.c` with `configRUN_MULTIPLE_PRIORITIES
 = 1` and no core affinity (`docs/plans/smp.md`). Three independent proofs that
 it does what the C does:
 
-- **The standard demo tasks, on two cores, trace for trace.** Nine
+- **The standard demo tasks, on two cores, trace for trace.** The first nine
   `Demo/Common/Minimal` scenarios run on two cores against FreeRTOS built
   with `configNUMBER_OF_CORES 2` (the umbrella's `oracle/harness-smp`, a
   deterministic two-core port): every line identical at 20,000 ticks, 900,000

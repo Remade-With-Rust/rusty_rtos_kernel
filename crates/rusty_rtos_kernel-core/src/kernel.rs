@@ -43,7 +43,7 @@ use crate::name::Name;
 use crate::queue::Queue;
 use crate::queue::Wait;
 use crate::stream::StreamBuffer;
-use crate::timer::{Message, Timer};
+use crate::timer::{Command, Message, Timer};
 use crate::{OVERHEAD_LISTS, list_slots_for, lists_for};
 
 /// How many times [`Kernel::trace_failure_or_owe`] has been entered.
@@ -230,12 +230,16 @@ pub(crate) struct Tcb {
     /// event item value — so the second call has to know it is the far side
     /// of the switch and not a fresh wait.
     event_blocked: bool,
+    /// Which command [`Tcb::held`] belongs to.
+    held_command: Option<Command>,
     /// What a timer command that blocked on a full command queue is sending:
     /// for `xTimerStart` and `xTimerReset`, the tick count the C read ONCE,
     /// before the send, and carries through the block in its message. See
     /// [`Kernel::timer_command`]. Two words taken out of `_stride_pad`, so it
     /// costs no RAM.
     held: crate::timer::Split64,
+    /// The timer [`Tcb::held`] is for. One of the stride's padding words.
+    held_timer: TimerHandle,
     /// Padding that rounds `Slot<Tcb>` up to a POWER OF TWO (128 bytes), so
     /// `index * size_of::<Slot<Tcb>>()` is a shift and not a multiply.
     ///
@@ -259,18 +263,28 @@ pub(crate) struct Tcb {
 /// 64-bit host only) both change size. Nine words gives 128 bytes on a 32-bit
 /// target -- the number `bench/kernel-ram` pins and `bench/kernel-flash`'s
 /// `mul = 0` depends on -- and four gives 128 on the host. Two of each went to
-/// [`Tcb::held`] (2026-10-02) and one of each to [`Tcb::reap_seq`]
-/// (2026-10-04), so it is six and one now.
+/// [`Tcb::held`] (2026-10-02), one of each to [`Tcb::reap_seq`] (2026-10-04)
+/// and one of each to [`Tcb::held_timer`] (2026-12-24). [`Tcb::held_command`]
+/// then took one more on 32 bits, where the byte-sized fields filled their
+/// last word exactly; so it is four and none now.
 ///
 /// Before this was split, the host slot was 144 bytes and every TCB index cost
 /// a `lea`+`shl` where a power-of-two stride costs one `shl`.
 #[cfg(target_pointer_width = "64")]
-pub(crate) const STRIDE_PAD_WORDS: usize = 1;
+pub(crate) const STRIDE_PAD_WORDS: usize = 0;
 
-/// See the 64-bit case above; seven words is what makes an rv32 `Slot<Tcb>`
+/// See the 64-bit case above; this count is what makes an rv32 `Slot<Tcb>`
 /// 128 bytes, and that number is pinned by two benches.
 #[cfg(not(target_pointer_width = "64"))]
-pub(crate) const STRIDE_PAD_WORDS: usize = 6;
+pub(crate) const STRIDE_PAD_WORDS: usize = 4;
+
+/// The stride itself, so that a field added to [`Tcb`] cannot move it
+/// unnoticed: two arenas one task apart differ by one slot.
+const _: () = assert!(
+    core::mem::size_of::<Arena<TaskKind, Tcb, 9>>()
+        - core::mem::size_of::<Arena<TaskKind, Tcb, 8>>()
+        == 128
+);
 
 /// How many notification slots a task has room for.
 ///
@@ -455,7 +469,7 @@ pub struct Kernel<
     /// the arena. Only the three sites that park a task raise it, and only a
     /// take that finds a slot set lowers it, so it counts exactly the slots
     /// that are not `QueueResume::No`.
-    queue_resumes: u16,
+    pub(crate) queue_resumes: u16,
     /// How many tasks are parked inside an event-group wait, for the same
     /// reason [`Kernel::queue_resumes`] exists: `take_event_resume` runs at
     /// the top of every `event_group_wait_bits` and every `event_group_sync`,
@@ -1650,6 +1664,19 @@ where
         }
     }
 
+    /// `queueYIELD_IF_USING_PREEMPTION()` and its `tasks.c` twins: whether a
+    /// call that woke a task above the running one yields for it. Not in a
+    /// one-core cooperative build, where that task waits until the running
+    /// one blocks or yields.
+    ///
+    /// On two cores the question is not asked here: whether THIS core owes a
+    /// yield was decided where the task was readied, and the cooperative
+    /// oracle trace pins what becomes of it.
+    ///
+    /// A `const` in the callers' own conditions, and not a wrapper around
+    /// `port_yield`: the wrapper moved nine rows by up to +1.07%.
+    pub(crate) const YIELDS_ON_WAKE: bool = C::USE_PREEMPTION || C::NUMBER_OF_CORES > 1;
+
     /// `taskYIELD()` from a task body (the idle task's yield).
     pub fn task_yield(&mut self) {
         self.port_yield();
@@ -1703,7 +1730,9 @@ where
             stream_timed: false,
             stream_waited: false,
             stream_local: 0,
+            held_command: None,
             held: crate::timer::Split64::new(0),
+            held_timer: TimerHandle::NULL,
             reap_seq: 0,
             _stride_pad: [0; STRIDE_PAD_WORDS],
         };
@@ -1848,6 +1877,22 @@ where
     }
 
     // ---------------------------------------------------- scheduler start --
+
+    /// Leave `task`, woken by an interrupt, for `xTaskResumeAll` to ready.
+    ///
+    /// `listINSERT_END`, as `remove_from_event_list`: the list is readied in
+    /// the order the interrupts woke the tasks, not by priority.
+    ///
+    /// Cold and out of line: a notification that finds the scheduler running
+    /// pays 4 instructions for this branch, 6 with it in line and 12 with
+    /// it out of line but not marked cold.
+    #[cold]
+    #[inline(never)]
+    fn pend_ready(&mut self, task: TaskHandle) -> Result<()> {
+        let event = Self::event_item(task);
+        let _ = self.lists.remove(event);
+        self.lists.insert_end(Self::pending_ready_list(), event)
+    }
 
     /// `vTaskStartScheduler`, minus the part that never returns.
     ///
@@ -2174,30 +2219,34 @@ where
         // time, so the item IS the task, and the walk can skip a held one
         // without resolving it through the arena. Only the task chosen is
         // resolved. A core holding nothing names an item no list can contain.
+        // Words and not `ItemId`s: two halfwords go into one register, and the
+        // walk then shifts them out of it for every compare.
         //
         // Once the scheduler runs, no core's current task is null: the idle
         // tasks take every core before `running` is set, and only a pick ever
         // replaces one. So the null test -- a compare and a select per core,
         // on every switch -- is for a switch made before the start.
-        let held: [ItemId; MAX_CORES] = if self.running {
+        let held: [u32; MAX_CORES] = if self.running {
             core::array::from_fn(|c| {
                 if c < Self::cores() {
-                    Self::state_item(self.current_of(c))
+                    u32::from(Self::state_item(self.current_of(c)))
                 } else {
-                    ItemId::MAX
+                    u32::MAX
                 }
             })
         } else {
             core::array::from_fn(|c| {
                 let task = self.current_of(c);
                 if c < Self::cores() && !task.is_null() {
-                    Self::state_item(task)
+                    u32::from(Self::state_item(task))
                 } else {
-                    ItemId::MAX
+                    u32::MAX
                 }
             })
         };
-        let mine = held.get(core).copied().unwrap_or(ItemId::MAX);
+        // This core's own, from the handle already read: indexing `held` by
+        // the core puts the array in memory for that one read.
+        let mine = Self::state_item(current);
         let mut priority = self.top_ready_priority;
         let mut decrement_top = true;
         loop {
@@ -2215,12 +2264,12 @@ where
                 // in (`mov %r11d,%r12d`, 53,176 times in semtest).
                 let mut pick = None;
                 for item in self.lists.iter(list) {
-                    if !held.contains(&item) {
+                    if !held.contains(&u32::from(item)) {
                         if let Some(task) = self.tcbs.handle_at(item) {
                             pick = Some(Some(task));
                             break;
                         }
-                    } else if item == mine {
+                    } else if item == mine && !self.current_of(core).is_null() {
                         pick = Some(None);
                         break;
                     }
@@ -3020,45 +3069,8 @@ where
         let caller = self.cur();
         let state = self.notify_state_of(caller, index);
         if state != NotifyState::Received && ticks > 0 && !self.notify_blocked(caller) {
-            self.suspend_all();
-            self.enter_critical();
-            let mut should_block = false;
-            if self.notify_state_of(caller, index) != NotifyState::Received {
-                if let Ok(tcb) = self.tcbs.resolve_mut(caller) {
-                    if let Some(slot) = tcb.notified.get_mut(index) {
-                        *slot &= !clear_on_entry;
-                    }
-                    if let Some(slot) = tcb.notify_state.get_mut(index) {
-                        *slot = NotifyState::Waiting;
-                    }
-                }
-                should_block = true;
-            }
-            self.exit_critical();
-            if should_block {
-                let tick = self.tick;
-                self.note_exits();
-                self.trace_task(caller, |task, name| Event::TaskNotifyWaitBlock {
-                    task,
-                    name,
-                    index,
-                });
-                let _ = tick;
-                self.add_current_task_to_delayed_list(ticks, true)?;
-            }
-            let already_yielded = self.resume_all();
-            if should_block && !already_yielded {
-                if self.cur() == caller {
-                    self.port_yield();
-                } else {
-                    self.owe_yield(caller);
-                }
-            }
-            // The C blocks here; this kernel comes back and is called again.
-            self.set_notify_blocked(caller, true);
-            return Ok(Wait::Blocked);
+            return self.notify_wait_block(caller, index, clear_on_entry, ticks);
         }
-        self.set_notify_blocked(caller, false);
         self.enter_critical();
         self.note_exits();
         self.trace_task(caller, |task, name| Event::TaskNotifyWait {
@@ -3066,20 +3078,74 @@ where
             name,
             index,
         });
-        let value = self.notified_value_of(caller, index);
-        let received = self.notify_state_of(caller, index) == NotifyState::Received;
+        // One resolve for the reads, the writes and `notify_blocked`, as in
+        // `notify_take`. There were four, and nothing between them moves a TCB.
+        let mut value = 0;
+        let mut received = false;
         if let Ok(tcb) = self.tcbs.resolve_mut(caller) {
-            if received {
-                if let Some(slot) = tcb.notified.get_mut(index) {
+            tcb.notify_blocked = false;
+            if let Some(slot) = tcb.notify_state.get_mut(index) {
+                received = *slot == NotifyState::Received;
+                *slot = NotifyState::NotWaiting;
+            }
+            if let Some(slot) = tcb.notified.get_mut(index) {
+                value = *slot;
+                if received {
                     *slot &= !clear_on_exit;
                 }
-            }
-            if let Some(slot) = tcb.notify_state.get_mut(index) {
-                *slot = NotifyState::NotWaiting;
             }
         }
         self.exit_critical();
         Ok(Wait::Ready((received, value)))
+    }
+
+    /// The half of `notify_wait` that waits, out of line for the reason
+    /// `notify_take_block` is.
+    #[inline(never)]
+    fn notify_wait_block(
+        &mut self,
+        caller: TaskHandle,
+        index: usize,
+        clear_on_entry: u32,
+        ticks: u64,
+    ) -> Result<Wait<(bool, u32)>> {
+        self.suspend_all();
+        self.enter_critical();
+        let mut should_block = false;
+        if self.notify_state_of(caller, index) != NotifyState::Received {
+            if let Ok(tcb) = self.tcbs.resolve_mut(caller) {
+                if let Some(slot) = tcb.notified.get_mut(index) {
+                    *slot &= !clear_on_entry;
+                }
+                if let Some(slot) = tcb.notify_state.get_mut(index) {
+                    *slot = NotifyState::Waiting;
+                }
+            }
+            should_block = true;
+        }
+        self.exit_critical();
+        if should_block {
+            let tick = self.tick;
+            self.note_exits();
+            self.trace_task(caller, |task, name| Event::TaskNotifyWaitBlock {
+                task,
+                name,
+                index,
+            });
+            let _ = tick;
+            self.add_current_task_to_delayed_list(ticks, true)?;
+        }
+        let already_yielded = self.resume_all();
+        if should_block && !already_yielded {
+            if self.cur() == caller {
+                self.port_yield();
+            } else {
+                self.owe_yield(caller);
+            }
+        }
+        // The C blocks here; this kernel comes back and is called again.
+        self.set_notify_blocked(caller, true);
+        Ok(Wait::Blocked)
     }
 
     /// `ulTaskGenericNotifyTake`: the notification used as a lightweight
@@ -3121,40 +3187,7 @@ where
         }
         let caller = self.cur();
         if self.notified_value_of(caller, index) == 0 && ticks > 0 && !self.notify_blocked(caller) {
-            self.suspend_all();
-            self.enter_critical();
-            let mut should_block = false;
-            // Re-checked inside the section, as the C does: a notify from
-            // an ISR between the two reads would otherwise be lost.
-            if self.notified_value_of(caller, index) == 0 {
-                if let Ok(tcb) = self.tcbs.resolve_mut(caller) {
-                    if let Some(slot) = tcb.notify_state.get_mut(index) {
-                        *slot = NotifyState::Waiting;
-                    }
-                }
-                should_block = true;
-            }
-            self.exit_critical();
-            if should_block {
-                // The C traces BEFORE it adds itself to the delayed list.
-                self.note_exits();
-                self.trace_task(caller, |task, name| Event::TaskNotifyTakeBlock {
-                    task,
-                    name,
-                    index,
-                });
-                self.add_current_task_to_delayed_list(ticks, true)?;
-            }
-            let already_yielded = self.resume_all();
-            if should_block && !already_yielded {
-                if self.cur() == caller {
-                    self.port_yield();
-                } else {
-                    self.owe_yield(caller);
-                }
-            }
-            self.set_notify_blocked(caller, true);
-            return Ok(Wait::Blocked);
+            return self.notify_take_block(caller, index, ticks);
         }
         self.enter_critical();
         self.note_exits();
@@ -3196,6 +3229,54 @@ where
         }
         self.exit_critical();
         Ok(Wait::Ready(value))
+    }
+
+    /// The half of `notify_take` that waits.
+    ///
+    /// Out of line, and returning what its caller returns: the call is then the
+    /// last thing `notify_take` does, and a take that finds its count needs no
+    /// frame of its own.
+    #[inline(never)]
+    fn notify_take_block(
+        &mut self,
+        caller: TaskHandle,
+        index: usize,
+        ticks: u64,
+    ) -> Result<Wait<u32>> {
+        self.suspend_all();
+        self.enter_critical();
+        let mut should_block = false;
+        // Re-checked inside the section, as the C does: a notify from
+        // an ISR between the two reads would otherwise be lost.
+        if self.notified_value_of(caller, index) == 0 {
+            if let Ok(tcb) = self.tcbs.resolve_mut(caller) {
+                if let Some(slot) = tcb.notify_state.get_mut(index) {
+                    *slot = NotifyState::Waiting;
+                }
+            }
+            should_block = true;
+        }
+        self.exit_critical();
+        if should_block {
+            // The C traces BEFORE it adds itself to the delayed list.
+            self.note_exits();
+            self.trace_task(caller, |task, name| Event::TaskNotifyTakeBlock {
+                task,
+                name,
+                index,
+            });
+            self.add_current_task_to_delayed_list(ticks, true)?;
+        }
+        let already_yielded = self.resume_all();
+        if should_block && !already_yielded {
+            if self.cur() == caller {
+                self.port_yield();
+            } else {
+                self.owe_yield(caller);
+            }
+        }
+        self.set_notify_blocked(caller, true);
+        Ok(Wait::Blocked)
     }
 
     /// `xTaskGetHandle`: the task registered under `name`.
@@ -3350,11 +3431,17 @@ where
         action: NotifyAction,
         from_isr: bool,
     ) -> Result<(bool, bool)> {
-        let original = self.notify_state_of(task, index);
+        let mut original = NotifyState::NotWaiting;
         let mut ok = true;
+        // Read with the notification and carried: after the list edits below
+        // LLVM cannot prove the TCB unchanged, and it was resolved twice more
+        // for this.
+        let woken;
         {
             let tcb = self.tcbs.resolve_mut(task)?;
+            woken = tcb.priority;
             if let Some(slot) = tcb.notify_state.get_mut(index) {
+                original = *slot;
                 *slot = NotifyState::Received;
             }
             if let Some(slot) = tcb.notified.get_mut(index) {
@@ -3387,15 +3474,17 @@ where
         if original == NotifyState::Waiting {
             let item = Self::state_item(task);
             if from_isr && self.suspended_depth != 0 {
-                let _ = self.lists.remove(Self::event_item(task));
-                let value = self.lists.value(Self::event_item(task))?;
-                self.lists
-                    .insert(Self::pending_ready_list(), Self::event_item(task), value)?;
+                self.pend_ready(task)?;
             } else {
-                if self.lists.container(item)?.is_some() {
-                    let _ = self.lists.remove(item);
-                }
-                self.add_task_to_ready_list(task)?;
+                // In no event list, the C asserts here: it waits for a
+                // notification and nothing else. A task woken out of that
+                // wait by `abort_delay` that never made the call again can be
+                // in one -- still marked as waiting, blocked on a queue
+                // since -- and an item left there fails its next block half
+                // way through, with the scheduler suspended.
+                let _ = self.lists.remove(Self::event_item(task));
+                let _ = self.lists.remove(item);
+                self.add_task_to_ready_list_at(task, woken)?;
                 // `configUSE_TICKLESS_IDLE`: a task that leaves the delayed
                 // list early must not leave its wake time behind as the next
                 // unblock time, or a tickless sleep is cut short and a step
@@ -3404,7 +3493,6 @@ where
                     self.reset_next_task_unblock_time();
                 }
             }
-            let woken = self.tcbs.resolve(task).map(|t| t.priority).unwrap_or(0);
             if C::NUMBER_OF_CORES > 1 {
                 // `prvYieldForTask`; the caller's flag is whether THIS core
                 // now owes a yield, and a task-side notify takes it here.
@@ -3422,7 +3510,7 @@ where
                     // is why the tick hook runs before the yield-pending
                     // test and not after it.
                     self.set_pending_here(true);
-                } else {
+                } else if Self::YIELDS_ON_WAKE {
                     // taskYIELD_ANY_CORE_IF_USING_PREEMPTION, inside the
                     // section.
                     self.port_yield();
@@ -3569,15 +3657,59 @@ where
             .is_ok_and(|t| t.wait.entry_set && t.wait.queue == queue)
     }
 
-    /// The value [`Kernel::hold`] kept for `task`.
-    pub(crate) fn held(&self, task: TaskHandle) -> u64 {
-        self.tcbs.resolve(task).map_or(0, |t| t.held.get())
+    /// The value a timer command sends when `task` already has a wait frame
+    /// on the command queue.
+    ///
+    /// The frame alone does not say WHOSE wait it is. A task woken from (or
+    /// aborted out of) a command that blocked may never call it again and go
+    /// on to issue another, and that one must not be sent with the first
+    /// one's value: a new period arriving as a start's command time is a time
+    /// in the future, and `prvReloadTimer` then reloads towards it for up to
+    /// four billion periods with the daemon never returning. The C cannot do
+    /// this, because its message is a local of the call.
+    ///
+    /// So [`Kernel::hold`] keeps the command and the timer with the value,
+    /// and only the same call again is the retry: it takes the held sample.
+    /// Any other starts its own wait, with its own value and block time.
+    ///
+    /// Out of line: only a call that finds a frame gets here.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn resume_timer_command(
+        &mut self,
+        task: TaskHandle,
+        timer: TimerHandle,
+        command: Command,
+        value: u64,
+    ) -> u64 {
+        if let Ok(tcb) = self.tcbs.resolve_mut(task) {
+            let held = tcb.held.get();
+            if tcb.held_command == Some(command)
+                && tcb.held_timer == timer
+                // A period is the caller's own argument, not a sample of the
+                // clock, so a different one is a different command.
+                && (command.is_start_or_reset() || held == value)
+            {
+                return held;
+            }
+        }
+        self.end_wait(task);
+        let _ = self.take_queue_resume(task);
+        value
     }
 
     /// Keep what a blocked timer command is sending, for its retry.
-    pub(crate) fn hold(&mut self, task: TaskHandle, value: u64) {
+    pub(crate) fn hold(
+        &mut self,
+        task: TaskHandle,
+        timer: TimerHandle,
+        command: Command,
+        value: u64,
+    ) {
         if let Ok(tcb) = self.tcbs.resolve_mut(task) {
             tcb.held = crate::timer::Split64::new(value);
+            tcb.held_timer = timer;
+            tcb.held_command = Some(command);
         }
     }
 
@@ -3992,7 +4124,7 @@ where
         let woken = self.tcbs.resolve(task).map(|t| t.priority).unwrap_or(0);
         if C::NUMBER_OF_CORES > 1 {
             let _ = self.smp_readied(task, woken);
-        } else if woken > self.current_priority() {
+        } else if C::USE_PREEMPTION && woken > self.current_priority() {
             self.set_pending_here(true);
         }
         let _ = self.resume_all();
@@ -4121,7 +4253,8 @@ where
     /// `vTaskSuspend`. `None` suspends the calling task.
     ///
     /// # Errors
-    /// [`Error::Gone`] for a stale handle.
+    /// [`Error::Gone`] for a stale handle, or a task that deleted itself and
+    /// has not been freed yet.
     pub fn suspend(&mut self, task: Option<TaskHandle>) -> Result<()> {
         let caller = self.cur();
         let target = task.unwrap_or(caller);
@@ -4131,11 +4264,18 @@ where
                 self.exit_critical();
                 return Err(Error::Gone);
             }
-            self.trace_task(target, |task, name| Event::TaskSuspend { task, name });
             let item = Self::state_item(target);
-            // `remove` is its own guard: it answers `NotActive` for an item
-            // in no list, and the result was discarded either way.
-            let _ = self.lists.remove(item);
+            // A live task is always in some state list. One in none has
+            // deleted itself and waits for the idle task to free its TCB
+            // (`xTasksWaitingTermination`, which here is a number in the TCB
+            // and not a list). Putting it on the suspended list would leave
+            // the item linked when the slot is reused, and the next create
+            // there would fail half way. To its callers it is deleted.
+            if self.lists.remove(item).is_err() {
+                self.exit_critical();
+                return Err(Error::Gone);
+            }
+            self.trace_task(target, |task, name| Event::TaskSuspend { task, name });
             let event = Self::event_item(target);
             if self.lists.container(event)?.is_some() {
                 let _ = self.lists.remove(event);
@@ -4340,6 +4480,11 @@ where
             let seq = self.reap_next;
             if let Ok(tcb) = self.tcbs.resolve_mut(target) {
                 tcb.reap_seq = seq;
+                // It waits for nothing any more. A slot still marked as
+                // waiting (a wait aborted and never finished) would let a
+                // notification put the task back on a ready list, there for
+                // the reaper to free it on.
+                tcb.notify_state = [NotifyState::NotWaiting; MAX_NOTIFICATION_ENTRIES];
             }
             self.reap_waiting = self.reap_waiting.wrapping_add(1);
             self.trace_task(target, |task, name| Event::TaskDelete { task, name });
@@ -4384,7 +4529,7 @@ where
         self.account_for_allocation();
         // `vPortFree( pxTCB )`.
         self.account_for_allocation();
-        let _ = self.tcbs.remove(task);
+        let _ = self.tcbs.discard(task);
 
         // The index is now free for reuse, so mark the task UNSTARTED.
         //
@@ -4478,9 +4623,19 @@ where
     /// found a task waiting -- which is rare, and the arena is small.
     fn reap_head(&self) -> Option<TaskHandle> {
         let mut head: Option<(u32, TaskHandle)> = None;
+        // Every waiting task has been seen once `reap_waiting` of them have,
+        // and with one waiting -- a task that exits, then an idle pass -- that
+        // is the first one met.
+        let mut left = self.reap_waiting;
         for (task, tcb) in self.tcbs.iter() {
-            if tcb.reap_seq != 0 && head.is_none_or(|(seq, _)| tcb.reap_seq < seq) {
-                head = Some((tcb.reap_seq, task));
+            if tcb.reap_seq != 0 {
+                if head.is_none_or(|(seq, _)| tcb.reap_seq < seq) {
+                    head = Some((tcb.reap_seq, task));
+                }
+                left = left.wrapping_sub(1);
+                if left == 0 {
+                    break;
+                }
             }
         }
         head.map(|(_, task)| task)
@@ -4505,7 +4660,12 @@ where
                 name,
                 priority: Self::priority_value(new_priority),
             });
-            let base = self.tcbs.resolve(target)?.base_priority;
+            // Both read here, before the writes and the list edits: after
+            // those LLVM has to find the TCB again for every field.
+            let (base, used_on_entry) = {
+                let tcb = self.tcbs.resolve(target)?;
+                (tcb.base_priority, tcb.priority)
+            };
             // SMP (`vTaskPrioritySet`): raising readies a contender anywhere
             // (`taskYIELD_ANY_CORE`); lowering a RUNNING task yields the core
             // running it (`taskYIELD_TASK_CORE`), which may not be this one.
@@ -4523,15 +4683,14 @@ where
                 } else if target == self.cur() {
                     yield_required = true;
                 }
-                let used_on_entry = self.tcbs.resolve(target)?.priority;
-                {
-                    let tcb = self.tcbs.resolve(target)?;
-                    let raise = tcb.base_priority == tcb.priority || new_priority > tcb.priority;
-                    if raise {
-                        self.set_task_priority(target, new_priority)?;
-                    }
-                    self.tcbs.resolve_mut(target)?.base_priority = new_priority;
-                }
+                // An inherited priority is kept unless the new one is above it.
+                let priority = if base == used_on_entry || new_priority > used_on_entry {
+                    self.set_task_priority(target, new_priority)?;
+                    new_priority
+                } else {
+                    used_on_entry
+                };
+                self.tcbs.resolve_mut(target)?.base_priority = new_priority;
                 // "Only reset the event list item value if the value is not
                 // being used for anything else" (taskEVENT_LIST_ITEM_VALUE_IN_USE).
                 self.set_event_priority_value(target, new_priority)?;
@@ -4550,8 +4709,7 @@ where
                         if let Some(core) = smp_yield_core {
                             self.yield_core(core);
                         } else if smp_yield_for {
-                            let now = self.tcbs.resolve(target)?.priority;
-                            self.yield_for_task(target, now);
+                            self.yield_for_task(target, priority);
                         }
                         if self.pending_here() {
                             self.port_yield();
@@ -4607,9 +4765,13 @@ where
             let Ok(task) = self.task_of_event_item(item) else {
                 break;
             };
+            // Read once, before the list edits, as `resume` does.
+            let Ok(woken) = self.tcbs.resolve(task).map(|t| t.priority) else {
+                break;
+            };
             let _ = self.lists.remove(Self::event_item(task));
             let _ = self.lists.remove(Self::state_item(task));
-            if self.add_task_to_ready_list(task).is_err() {
+            if self.add_task_to_ready_list_at(task, woken).is_err() {
                 break;
             }
             moved_any = true;
@@ -4622,11 +4784,8 @@ where
             // picked ANOTHER: two cores both running idle, an ISR give under
             // suspension woke a task onto core 1, and the resume yielded
             // core 0 as well (the API differential, step 14312).
-            if C::NUMBER_OF_CORES == 1 {
-                let woken = self.tcbs.resolve(task).map(|t| t.priority).unwrap_or(0);
-                if woken > self.current_priority() {
-                    self.set_pending_here(true);
-                }
+            if C::NUMBER_OF_CORES == 1 && woken > self.current_priority() {
+                self.set_pending_here(true);
             }
         }
         if moved_any {
@@ -4679,16 +4838,51 @@ where
 
     /// `xTaskResumeAll`; `true` when it yielded on the caller's behalf.
     ///
-    /// Out of line for the cold callers; the body is [`Kernel::resume_all_inline`].
+    /// Out of line, and in two halves: the first answers that the suspension
+    /// left nothing behind, which it almost always did, and hands the rest --
+    /// its critical section still open -- to the second. That call is a jump,
+    /// so this half keeps no frame. `resume_all_inline` is the same thing for
+    /// the callers that want it in line.
     #[inline(never)]
     pub fn resume_all(&mut self) -> bool {
-        self.resume_all_inline()
+        self.enter_critical();
+        self.suspended_depth = self.suspended_depth.saturating_sub(1);
+        if self.suspended_depth == 0
+            && self.task_count > 0
+            && (!self.lists.is_empty_of(Self::pending_ready_list())
+                || self.pended_ticks > 0
+                || self.pending_here())
+        {
+            return self.resume_all_owed();
+        }
+        self.exit_critical();
+        false
     }
 
-    /// The body of [`Kernel::resume_all`], in line for the hot callers
-    /// (one shared body under the `small` feature).
-    #[cfg_attr(not(feature = "small"), inline(always))]
-    #[cfg_attr(feature = "small", inline(never))]
+    /// The rest of `resume_all`, in the critical section it opened.
+    #[inline(never)]
+    fn resume_all_owed(&mut self) -> bool {
+        self.drain_pending_ready();
+        self.unwind_pended_ticks();
+        let owed = self.pending_here();
+        if Self::YIELDS_ON_WAKE && owed {
+            // taskYIELD_TASK_CORE_IF_USING_PREEMPTION: inside the section.
+            self.port_yield();
+        }
+        self.exit_critical();
+        owed && C::USE_PREEMPTION
+    }
+
+    /// [`Kernel::resume_all`] in line, under the `small` feature a call to it.
+    #[cfg(feature = "small")]
+    #[inline(always)]
+    pub(crate) fn resume_all_inline(&mut self) -> bool {
+        self.resume_all()
+    }
+
+    /// [`Kernel::resume_all`] in line, for the hot callers.
+    #[cfg(not(feature = "small"))]
+    #[inline(always)]
     pub(crate) fn resume_all_inline(&mut self) -> bool {
         let mut already_yielded = false;
         self.enter_critical();
@@ -4701,7 +4895,7 @@ where
                 if self.pended_ticks > 0 {
                     self.unwind_pended_ticks();
                 }
-                if self.pending_here() {
+                if Self::YIELDS_ON_WAKE && self.pending_here() {
                     if C::USE_PREEMPTION {
                         already_yielded = true;
                     }
@@ -4990,6 +5184,8 @@ where
         self.lists
             .set_value(item, value | EVENT_LIST_ITEM_VALUE_IN_USE)?;
         let task = self.task_of_event_item(item)?;
+        // Read here and carried, as `remove_from_event_list` does.
+        let woken = self.tcbs.resolve(task)?.priority;
         let _ = self.lists.remove(item);
         // `configUSE_TICKLESS_IDLE`: here the C resets BEFORE the task leaves
         // its delayed list, so the answer can still be the task's own wake.
@@ -4997,8 +5193,7 @@ where
             self.reset_next_task_unblock_time();
         }
         let _ = self.lists.remove(Self::state_item(task));
-        self.add_task_to_ready_list(task)?;
-        let woken = self.tcbs.resolve(task)?.priority;
+        self.add_task_to_ready_list_at(task, woken)?;
         if C::NUMBER_OF_CORES > 1 {
             let _ = self.smp_readied(task, woken);
         } else if woken > self.current_priority() {
@@ -5195,6 +5390,23 @@ where
             return Ok(false);
         }
         let item = Self::state_item(holder);
+        // The giver is the holder, and the holder is running: the C asserts
+        // it (`pxTCB == pxCurrentTCB`) and this kernel does not refuse the
+        // give. But a holder that is not this task may be BLOCKED, and moving
+        // it to a ready list would wake it early with its event item still on
+        // the list it waits in. It drops the priority where it is.
+        if holder != self.cur()
+            && self.lists.container(item) != Ok(Some(Self::ready_list(priority)))
+        {
+            self.trace_task(holder, |task, name| Event::TaskPriorityDisinherit {
+                task,
+                name,
+                priority: Self::priority_value(base),
+            });
+            self.set_task_priority(holder, base)?;
+            self.set_event_priority_value(holder, base)?;
+            return Ok(false);
+        }
         if self.lists.remove(item).is_err() {
             return Ok(false);
         }

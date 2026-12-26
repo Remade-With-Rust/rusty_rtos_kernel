@@ -175,20 +175,22 @@ where
         // `xBufferSizeBytes++` before the allocation: the spare byte.
         let length = size.saturating_add(1);
         let base = self.take_bytes(length).ok_or(Error::Full)?;
-        let handle = self
-            .buffers
-            .try_insert(StreamBuffer {
-                base,
-                length,
-                trigger,
-                head: 0,
-                tail: 0,
-                waiting_to_receive: TaskHandle::NULL,
-                waiting_to_send: TaskHandle::NULL,
-                is_message,
-                notify_index: 0,
-            })
-            .map_err(|_| Error::Full)?;
+        let Ok(handle) = self.buffers.try_insert(StreamBuffer {
+            base,
+            length,
+            trigger,
+            head: 0,
+            tail: 0,
+            waiting_to_receive: TaskHandle::NULL,
+            waiting_to_send: TaskHandle::NULL,
+            is_message,
+            notify_index: 0,
+        }) else {
+            // The bytes were already taken, and nothing else would ever
+            // give them back. `new_queue` does the same with its slots.
+            self.give_bytes(base, length);
+            return Err(Error::Full);
+        };
         self.account_for_allocation();
         // The malloc's `xTaskResumeAll` can release a tick and switch us
         // away, and the C's thread then stops there with
@@ -666,7 +668,7 @@ where
                 b.meets_trigger(b.bytes_in_buffer())
             };
             if trigger {
-                self.send_completed(buffer)?;
+                self.send_completed(buffer);
             }
         }
         Ok(Ready(written))
@@ -883,7 +885,7 @@ where
                         bytes: received,
                     },
                 );
-                self.receive_completed(buffer)?;
+                self.receive_completed(buffer);
             }
         }
         Ok(Ready(received))
@@ -931,19 +933,27 @@ where
     // A3: ONE caller in the linked kernel, so this pays a prologue and epilogue
     // for a single call. Inlining moves the body rather than duplicating it.
     #[inline(always)]
-    fn send_completed(&mut self, buffer: StreamBufferHandle) -> Result<()> {
+    fn send_completed(&mut self, buffer: StreamBufferHandle) {
         if H::send_completed(self, buffer) {
-            return Ok(());
+            return;
         }
         self.suspend_all();
-        let waiting = self.buffers.resolve(buffer)?.waiting_to_receive;
+        // The bytes have moved, so nothing below can fail the call, and
+        // nothing may leave it early either: the scheduler is suspended.
+        let (waiting, index) = self
+            .buffers
+            .resolve(buffer)
+            .map_or((TaskHandle::NULL, 0), |b| {
+                (b.waiting_to_receive, b.notify_index)
+            });
         if !waiting.is_null() {
-            let index = self.buffers.resolve(buffer)?.notify_index;
-            let _ = self.notify(waiting, index, 0, NotifyAction::None)?;
-            self.buffers.resolve_mut(buffer)?.waiting_to_receive = TaskHandle::NULL;
+            // `Gone` is a reader deleted while it waited: nobody to wake.
+            let _ = self.notify(waiting, index, 0, NotifyAction::None);
+            if let Ok(b) = self.buffers.resolve_mut(buffer) {
+                b.waiting_to_receive = TaskHandle::NULL;
+            }
         }
         let _ = self.resume_all();
-        Ok(())
     }
 
     /// `xStreamBufferSendCompletedFromISR` / `sbSEND_COMPLETED_FROM_ISR`.
@@ -956,14 +966,16 @@ where
     /// # Errors
     /// [`Error::Gone`] for a stale handle.
     pub fn send_completed_from_isr(&mut self, buffer: StreamBufferHandle) -> Result<Woken> {
-        let waiting = self.buffers.resolve(buffer)?.waiting_to_receive;
+        let b = self.buffers.resolve(buffer)?;
+        let (waiting, index) = (b.waiting_to_receive, b.notify_index);
         if waiting.is_null() {
             return Ok(Woken::NO);
         }
-        let index = self.buffers.resolve(buffer)?.notify_index;
-        let (_, woken) = self.notify_from_isr(waiting, index, 0, NotifyAction::None)?;
+        // `Gone` is a reader deleted while it waited: nobody to wake, and
+        // the field is cleared all the same.
+        let notified = self.notify_from_isr(waiting, index, 0, NotifyAction::None);
         self.buffers.resolve_mut(buffer)?.waiting_to_receive = TaskHandle::NULL;
-        Ok(woken)
+        Ok(notified.map_or(Woken::NO, |(_, woken)| woken))
     }
 
     /// `xStreamBufferSendCompletedFromISR` with the C's ANSWER: whether a task
@@ -987,28 +999,36 @@ where
     }
 
     /// `sbRECEIVE_COMPLETED`.
-    fn receive_completed(&mut self, buffer: StreamBufferHandle) -> Result<()> {
+    ///
+    /// Nothing below may fail the call or leave it early, as in
+    /// [`Kernel::send_completed`].
+    fn receive_completed(&mut self, buffer: StreamBufferHandle) {
         self.suspend_all();
-        let waiting = self.buffers.resolve(buffer)?.waiting_to_send;
+        let (waiting, index) = self
+            .buffers
+            .resolve(buffer)
+            .map_or((TaskHandle::NULL, 0), |b| {
+                (b.waiting_to_send, b.notify_index)
+            });
         if !waiting.is_null() {
-            let index = self.buffers.resolve(buffer)?.notify_index;
-            let _ = self.notify(waiting, index, 0, NotifyAction::None)?;
-            self.buffers.resolve_mut(buffer)?.waiting_to_send = TaskHandle::NULL;
+            let _ = self.notify(waiting, index, 0, NotifyAction::None);
+            if let Ok(b) = self.buffers.resolve_mut(buffer) {
+                b.waiting_to_send = TaskHandle::NULL;
+            }
         }
         let _ = self.resume_all();
-        Ok(())
     }
 
     /// `sbRECEIVE_COMPLETED_FROM_ISR`.
     fn receive_completed_from_isr(&mut self, buffer: StreamBufferHandle) -> Result<Woken> {
-        let waiting = self.buffers.resolve(buffer)?.waiting_to_send;
+        let b = self.buffers.resolve(buffer)?;
+        let (waiting, index) = (b.waiting_to_send, b.notify_index);
         if waiting.is_null() {
             return Ok(Woken::NO);
         }
-        let index = self.buffers.resolve(buffer)?.notify_index;
-        let (_, woken) = self.notify_from_isr(waiting, index, 0, NotifyAction::None)?;
+        let notified = self.notify_from_isr(waiting, index, 0, NotifyAction::None);
         self.buffers.resolve_mut(buffer)?.waiting_to_send = TaskHandle::NULL;
-        Ok(woken)
+        Ok(notified.map_or(Woken::NO, |(_, woken)| woken))
     }
 
     // ------------------------------------------------ the ring itself --
@@ -1043,7 +1063,11 @@ where
                 // `length.to_le_bytes()`, not `(length as u64).to_le_bytes()`:
                 // the widening wrote eight bytes on a target whose `size_t` is
                 // four, and the top half was never sent.
-                next_head = if Self::MESSAGE_LENGTH_BYTES <= core::mem::size_of::<usize>() {
+                next_head = if let Some(next) =
+                    Self::write_whole_prefix(bytes, base, ring, length, next_head)
+                {
+                    next
+                } else if Self::MESSAGE_LENGTH_BYTES <= core::mem::size_of::<usize>() {
                     let raw = length.to_le_bytes();
                     let prefix = raw.get(..Self::MESSAGE_LENGTH_BYTES).unwrap_or(&raw);
                     Self::write_bytes_into(bytes, base, ring, prefix, next_head)
@@ -1113,6 +1137,27 @@ where
         Ok(count)
     }
 
+    /// A length prefix that fits before the ring's end, which is nearly every
+    /// one: a word whose size is known, so it is stores and no call. `None`
+    /// when it wraps, or when the prefix is not the target's word.
+    #[inline(always)]
+    fn write_whole_prefix(
+        bytes: &mut [u8],
+        base: usize,
+        ring: usize,
+        length: usize,
+        head: usize,
+    ) -> Option<usize> {
+        if Self::MESSAGE_LENGTH_BYTES != core::mem::size_of::<usize>() {
+            return None;
+        }
+        *bytes
+            .get_mut(base.wrapping_add(head)..base.wrapping_add(ring))?
+            .first_chunk_mut()? = length.to_le_bytes();
+        let next = head.wrapping_add(Self::MESSAGE_LENGTH_BYTES);
+        Some(if next >= ring { 0 } else { next })
+    }
+
     /// `prvWriteBytesToBuffer`: the ring wrap, in two `memcpy`s.
     ///
     /// The index arithmetic here is `wrapping_*`, because the geometry has
@@ -1146,7 +1191,7 @@ where
                 bytes.get_mut(from..from.wrapping_add(first)),
                 data.get(..first),
             ) {
-                dst.copy_from_slice(src);
+                copy_bytes(dst, src);
             }
             let rest = data.len().wrapping_sub(first);
             if rest > 0 {
@@ -1154,7 +1199,7 @@ where
                     bytes.get_mut(base..base.wrapping_add(rest)),
                     data.get(first..),
                 ) {
-                    dst.copy_from_slice(src);
+                    copy_bytes(dst, src);
                 }
                 return rest;
             }
@@ -1195,7 +1240,7 @@ where
                 out.get_mut(..first),
                 bytes.get(from..from.wrapping_add(first)),
             ) {
-                dst.copy_from_slice(src);
+                copy_bytes(dst, src);
             }
             let rest = out.len().wrapping_sub(first);
             if rest > 0 {
@@ -1203,7 +1248,7 @@ where
                     out.get_mut(first..),
                     bytes.get(base..base.wrapping_add(rest)),
                 ) {
-                    dst.copy_from_slice(src);
+                    copy_bytes(dst, src);
                 }
                 return rest;
             }
@@ -1245,6 +1290,21 @@ where
                 next,
             );
         }
+        // A whole word before the ring's end, which is nearly every prefix: a
+        // copy whose length is known, so it is loads and stores and no call.
+        if Self::MESSAGE_LENGTH_BYTES == core::mem::size_of::<usize>() {
+            let from = base.wrapping_add(tail);
+            if let Some(raw) = bytes
+                .get(from..base.wrapping_add(ring))
+                .and_then(|b| b.first_chunk())
+            {
+                let next = tail.wrapping_add(Self::MESSAGE_LENGTH_BYTES);
+                return (
+                    usize::from_le_bytes(*raw),
+                    if next >= ring { 0 } else { next },
+                );
+            }
+        }
         let mut raw = [0_u8; core::mem::size_of::<usize>()];
         // Delegated. This held its OWN two-copy ring walk plus a byte-at-a-time
         // fallback -- a third hand-rolled version of the same walk -- and the
@@ -1260,6 +1320,44 @@ where
         };
         (usize::from_le_bytes(raw), next)
     }
+}
+
+/// One of the ring's copies; both slices are the same length.
+#[inline(always)]
+fn copy_bytes(dst: &mut [u8], src: &[u8]) {
+    if src.len() >= 16 {
+        dst.copy_from_slice(src);
+    } else {
+        copy_short(dst, src);
+    }
+}
+
+/// Fewer than sixteen bytes, by the bits of the length: eight, four, two, one.
+///
+/// `memcpy` moves those a byte at a time on rv32, 56 instructions for eight
+/// bytes, where this takes 31. There is no loop here on purpose: LLVM turns a
+/// copying loop back into the call to `memcpy`.
+#[inline(never)]
+fn copy_short(dst: &mut [u8], src: &[u8]) {
+    let n = src.len();
+    // Each step starts where the larger ones before it stopped.
+    macro_rules! step {
+        ($size:literal, $at:expr) => {
+            if n & $size != 0 {
+                let at = $at;
+                if let (Some(d), Some(s)) = (
+                    dst.get_mut(at..).and_then(|d| d.first_chunk_mut::<$size>()),
+                    src.get(at..).and_then(|s| s.first_chunk::<$size>()),
+                ) {
+                    *d = *s;
+                }
+            }
+        };
+    }
+    step!(8, 0);
+    step!(4, n & 8);
+    step!(2, n & 12);
+    step!(1, n & 14);
 }
 
 // ================================================================ tests ==

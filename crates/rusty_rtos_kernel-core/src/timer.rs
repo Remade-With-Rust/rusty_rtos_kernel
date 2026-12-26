@@ -103,7 +103,7 @@ impl Command {
         self.id() >= Self::FIRST_FROM_ISR
     }
 
-    const fn is_start_or_reset(self) -> bool {
+    pub(crate) const fn is_start_or_reset(self) -> bool {
         matches!(
             self,
             Self::Start | Self::StartFromIsr | Self::Reset | Self::ResetFromIsr
@@ -464,6 +464,39 @@ where
         value: u64,
         ticks: u64,
     ) -> Result<Wait<bool>> {
+        // A queue with room takes the message, so nothing has to be kept for
+        // the retry of a send that waits, and the call pays no registers to
+        // keep it in. With no task stopped part-way through a queue call,
+        // `queue_send_generic` has no way to answer `Blocked` here.
+        if !T::EMITS
+            && self.queue_resumes == 0
+            && !command.is_from_isr()
+            && !self.waiting_on(self.cur(), self.timer_queue)
+            && self.timer_queue_has_room()
+        {
+            let message = Message {
+                command,
+                value,
+                timer,
+                ..Message::default()
+            };
+            let ticks = if self.is_running() { ticks } else { 0 };
+            return self.post_timer_message(message, ticks);
+        }
+        self.timer_command_waiting(timer, command, value, ticks)
+    }
+
+    /// The whole of [`Kernel::timer_command`]: for a send that may have to
+    /// wait or is the retry of one that did, and for a sink with a line to
+    /// write.
+    #[inline(never)]
+    fn timer_command_waiting(
+        &mut self,
+        timer: TimerHandle,
+        command: Command,
+        value: u64,
+        ticks: u64,
+    ) -> Result<Wait<bool>> {
         // The retry of a command that blocked on a full queue sends what its
         // first pass built. `xTimerStart` and `xTimerReset` read the tick
         // count ONCE, before the send, and the C carries that sample in the
@@ -472,10 +505,14 @@ where
         // expire that much late. The API differential found it with the
         // daemon below a task (two cores, step 4015: blocked, a tick, then
         // the retry). The first pass's frame on the command queue is what
-        // says this is a retry.
+        // says a command is part-way through; `resume_timer_command` says
+        // whether it is THIS one.
         let caller = self.cur();
-        let retry = self.waiting_on(caller, self.timer_queue);
-        let value = if retry { self.held(caller) } else { value };
+        let value = if self.waiting_on(caller, self.timer_queue) {
+            self.resume_timer_command(caller, timer, command, value)
+        } else {
+            value
+        };
         let message = Message {
             command,
             value,
@@ -501,7 +538,7 @@ where
         // requires the next one to fail.
         match self.post_timer_message(message, ticks) {
             Ok(Wait::Blocked) => {
-                self.hold(caller, value);
+                self.hold(caller, timer, command, value);
                 Ok(Wait::Blocked)
             }
             Ok(Ready(ok)) => {
@@ -663,7 +700,14 @@ where
         };
         // `tracePEND_FUNC_CALL` is not one of the harness's hooks, so this
         // says nothing on either side.
-        self.post_timer_message(message, ticks)
+        let caller = self.cur();
+        let sent = self.post_timer_message(message, ticks);
+        if matches!(sent, Ok(Wait::Blocked)) {
+            // The frame on the command queue is this call's now, so a timer
+            // command an earlier call was abandoned in is over.
+            self.hold(caller, TimerHandle::NULL, message.command, param2);
+        }
+        sent
     }
 
     /// `xTimerPendFunctionCallFromISR`.
@@ -808,11 +852,14 @@ where
     /// The queue took the index, so the message it points at belongs to the
     /// queue until the daemon reads it.
     fn commit_timer_message(&mut self) {
-        self.timer_message_next = self
-            .timer_message_next
-            .saturating_add(1)
-            .checked_rem(C::TIMER_QUEUE_LENGTH)
-            .unwrap_or(0);
+        // The slot is below the length, so one past it wraps or is itself:
+        // a compare, where a remainder by ten is a multiply and seven more.
+        let next = self.timer_message_next.saturating_add(1);
+        self.timer_message_next = if next >= C::TIMER_QUEUE_LENGTH {
+            0
+        } else {
+            next
+        };
     }
 
     /// `uxQueueSpacesAvailable( xTimerQueue ) > 0`, without its critical
@@ -930,8 +977,12 @@ where
 
     /// The callback itself, through the application's hook.
     fn fire_timer(&mut self, timer: TimerHandle) {
+        // The name only for a sink that reads one, as at the create and the
+        // command send: the copy and the `from_utf8` behind `as_str` are most
+        // of what a fire costs.
         let (name, callback, id) = match self.timers.resolve(timer) {
-            Ok(t) => (t.name, t.callback, t.id.get()),
+            Ok(t) if T::WANTS_NAMES => (t.name, t.callback, t.id.get()),
+            Ok(t) => (Name::default(), t.callback, t.id.get()),
             Err(_) => return,
         };
         let tick = self.tick;
@@ -940,7 +991,7 @@ where
             tick,
             Event::TimerExpired {
                 timer,
-                name: name.as_str(),
+                name: if T::WANTS_NAMES { name.as_str() } else { "" },
             },
         );
         H::timer(self, timer, callback, id);
@@ -965,12 +1016,14 @@ where
         // `add_current_task_to_delayed_list`.
         let _ = self.lists.unlink(item);
         self.lists.set_value(item, expiry)?;
-        let period = self
-            .timers
-            .resolve(timer)
-            .map(|t| t.period.get())
-            .unwrap_or(1);
         if expiry <= now {
+            // Read here and not before: a timer whose expiry is still ahead,
+            // which is nearly all of them, never asks for its period.
+            let period = self
+                .timers
+                .resolve(timer)
+                .map(|t| t.period.get())
+                .unwrap_or(1);
             if now.wrapping_sub(command_time) & Self::MAX_DELAY >= period {
                 return Ok(true);
             }
@@ -1017,14 +1070,27 @@ where
     /// # Errors
     /// As the queue receive.
     pub fn process_one_timer_command(&mut self, ticks: u64) -> Result<Wait<bool>> {
-        match self.timer_receive_command(ticks)? {
-            Wait::Blocked => Ok(Wait::Blocked),
-            Ready(None) => Ok(Ready(false)),
-            Ready(Some(message)) => {
+        // `timer_receive_command`'s own match, and not a call to it: a whole
+        // `Message` inside a `Result` of a `Wait` of an `Option` is taken
+        // apart into bytes and put together again on the way through.
+        match self.queue_receive(self.timer_queue, ticks) {
+            Ok(Ready(slot)) => {
+                let message = self.timer_message(slot);
                 self.timer_execute_command(message)?;
                 Ok(Ready(true))
             }
+            Ok(Wait::Blocked) => Ok(Wait::Blocked),
+            Err(_) => Ok(Ready(false)),
         }
+    }
+
+    /// A copy of the message a received slot names.
+    #[inline(always)]
+    fn timer_message(&self, slot: u64) -> Message {
+        self.timer_messages
+            .get(slot as usize)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// The first half of [`Kernel::process_one_timer_command`]: the
@@ -1046,12 +1112,7 @@ where
     /// As the queue receive.
     pub fn timer_receive_command(&mut self, ticks: u64) -> Result<Wait<Option<Message>>> {
         match self.queue_receive(self.timer_queue, ticks) {
-            Ok(Ready(slot)) => Ok(Ready(Some(
-                self.timer_messages
-                    .get(slot as usize)
-                    .copied()
-                    .unwrap_or_default(),
-            ))),
+            Ok(Ready(slot)) => Ok(Ready(Some(self.timer_message(slot)))),
             Ok(Wait::Blocked) => Ok(Wait::Blocked),
             Err(_) => Ok(Ready(None)),
         }

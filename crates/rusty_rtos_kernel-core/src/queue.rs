@@ -213,26 +213,11 @@ where
     /// [`Error::Gone`] for a stale handle.
     pub fn queue_delete(&mut self, queue: QueueHandle) -> Result<()> {
         let q = *self.queues.resolve(queue)?;
-        // Give the item storage back when it is the last thing allocated.
-        //
-        // `new_queue` bump-allocates from `slots_used` and, until
-        // 2026-09-21, nothing ever lowered it: the DESCRIPTOR came back and
-        // the storage did not, so a create/delete loop exhausted `SLOTS`
-        // permanently. `AbortDelay` hits it after ~108 passes, which is how
-        // it was found, and any application with a queue per connection or
-        // per job hits it too.
-        //
-        // This is the same move `give_bytes` already makes for the byte
-        // arena — that allocator exists because "a bump allocator would run
-        // out in a few hundred ticks", and the identical argument applies
-        // here and was simply never made.
-        //
-        // Deliberately the END-OF-ARENA case only, and not a free list.
-        // The pattern that needs this is create-then-delete of the same
-        // object, where the deleted extent IS the last one, and it is what
-        // the corpus exercises. An out-of-order delete still strands its
-        // slots; that wants the full `free_blocks` treatment and is a
-        // larger change with more to prove.
+        // Give the item storage back, wherever it sits: `give_slots` keeps a
+        // free list and joins an extent to the neighbours it touches, so an
+        // out-of-order delete strands nothing. Until 2026-09-21 nothing came
+        // back at all, and a create/delete loop used `SLOTS` up for good;
+        // `AbortDelay` hits that after ~108 passes, which is how it was found.
         if q.kind.carries_data() {
             self.give_slots(q.base, q.length);
         }
@@ -518,7 +503,10 @@ where
                 q.tx_lock = UNLOCKED;
             }
             let senders = Self::queue_send_list(queue);
-            if !self.lists.is_empty_of(senders) && self.remove_from_event_list(senders)? {
+            if !self.lists.is_empty_of(senders)
+                && self.remove_from_event_list(senders)?
+                && Self::YIELDS_ON_WAKE
+            {
                 // queueYIELD_IF_USING_PREEMPTION(), inside the section.
                 self.port_yield();
             }
@@ -574,7 +562,8 @@ where
                 return Ok(false);
             }
             let member = self.queues.resolve(queue)?;
-            if !member.set_container.is_null() || member.waiting != 0 {
+            // In a set, and the set still exists: a deleted one holds nothing.
+            if self.queues.contains(member.set_container) || member.waiting != 0 {
                 return Ok(false);
             }
             self.queues.resolve_mut(queue)?.set_container = set;
@@ -672,7 +661,14 @@ where
     #[cold]
     fn notify_queue_set_container(&mut self, queue: QueueHandle) -> Result<bool> {
         let set = self.queues.resolve(queue)?.set_container;
-        let container = *self.queues.resolve(set)?;
+        let Ok(&container) = self.queues.resolve(set) else {
+            // The set was deleted with this queue still in it. Nobody can
+            // select from it, so nobody is told and the queue leaves it. An
+            // error here would come out of the middle of the caller's
+            // critical section, after the item had gone in.
+            self.queues.resolve_mut(queue)?.set_container = QueueHandle::NULL;
+            return Ok(false);
+        };
         if container.waiting >= container.length {
             // The C asserts this cannot happen and does nothing if it does.
             return Ok(false);
@@ -1063,7 +1059,7 @@ where
                 // An overwrite of an item that was already present is not an
                 // arrival: the count did not change, so the set is not told.
                 let overwrote = position == Position::Overwrite && previously_waiting > 0;
-                if !overwrote && self.notify_queue_set_container(queue)? {
+                if !overwrote && self.notify_queue_set_container(queue)? && Self::YIELDS_ON_WAKE {
                     self.port_yield();
                 }
                 self.exit_critical();
@@ -1087,7 +1083,7 @@ where
                 false
             };
             // queueYIELD_IF_USING_PREEMPTION(), inside the section.
-            if woke_higher || (yield_required && !had_receivers) {
+            if Self::YIELDS_ON_WAKE && (woke_higher || (yield_required && !had_receivers)) {
                 self.port_yield();
             }
             self.exit_critical();
@@ -1431,7 +1427,10 @@ where
                 // A peek wakes another *receiver*, not a sender: the item
                 // is still there.
                 let receivers = Self::queue_receive_list(queue);
-                if !self.lists.is_empty_of(receivers) && self.remove_from_event_list(receivers)? {
+                if !self.lists.is_empty_of(receivers)
+                    && self.remove_from_event_list(receivers)?
+                    && Self::YIELDS_ON_WAKE
+                {
                     self.port_yield();
                 }
             } else {
@@ -1440,7 +1439,10 @@ where
                     self.increment_mutexes_held(caller);
                 }
                 let senders = Self::queue_send_list(queue);
-                if !self.lists.is_empty_of(senders) && self.remove_from_event_list(senders)? {
+                if !self.lists.is_empty_of(senders)
+                    && self.remove_from_event_list(senders)?
+                    && Self::YIELDS_ON_WAKE
+                {
                     self.port_yield();
                 }
             }

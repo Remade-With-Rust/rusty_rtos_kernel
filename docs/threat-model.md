@@ -116,8 +116,9 @@ property.
 
 *Fuzzed:* `fuzz/kernel_api` drives every public call with arguments chosen
 by libFuzzer -- forged, stale and foreign handles, extreme tick counts,
-lengths past the arenas -- through the SAME dispatcher as `tests/no_panic.rs`
-(`tests/hammer/`), so a crash reproduces as an ordinary test. First run:
+lengths past the arenas, deletes of whatever is in use -- through the SAME dispatcher as `tests/no_panic.rs`
+(`tests/hammer/`), so a crash reproduces as an ordinary test. After every call no
+critical section may be open and the scheduler may not be suspended. First run:
 3,738,702 inputs in ten minutes, 2,150 edges, no crash.
 
 *Residual:* see §7 -- continuous fuzzing (H-27) needs thirty nights of the
