@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.6](https://github.com/Remade-With-Rust/rusty_rtos_kernel/compare/rusty_rtos_kernel-core-v0.3.5...rusty_rtos_kernel-core-v0.3.6) - 2026-12-26
+
+### Fixed
+
+- a task deleted before its create finished left a critical section open ([#14](https://github.com/Remade-With-Rust/rusty_rtos_kernel/pull/14))
+
 ## [0.3.5](https://github.com/Remade-With-Rust/rusty_rtos_kernel/compare/rusty_rtos_kernel-core-v0.3.4...rusty_rtos_kernel-core-v0.3.5) - 2026-12-26
 
 ### Other
